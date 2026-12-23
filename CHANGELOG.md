@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The prompt and the file runner now match MBASIC 5.21 on all 19 runnable examples in the specification.
+- Program edits and file operations preserve the previous program if a check fails.
+- Loops, error handlers, `DATA`, `CHAIN`, file records and formatted output follow the 5.21 rules more closely.
+- `RND`, `RANDOMIZE` and `LOG` use the 5.21 algorithms. Single-precision decimal conversion rounds at each step.
+
+### Added
+- The [compatibility review](docs/mbasic-521-review.md) describes the remaining differences and how to reproduce the tests.
+- `make test` runs the lexer checks and the compatibility tests. The latter require Python 3.
+
 ## [1.0.0] - 2024-XX-XX
 
 ### Added

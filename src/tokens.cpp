@@ -99,6 +99,7 @@ static const std::unordered_map<std::string, TokenType> keywords = {
     {"troff", TokenType::TROFF},
     {"wait", TokenType::WAIT},
     {"width", TokenType::WIDTH},
+    {"null", TokenType::NULL_STMT},
 
     // Operators
     {"mod", TokenType::MOD},
@@ -270,6 +271,7 @@ std::string token_type_name(TokenType t) {
         case TokenType::TROFF: return "TROFF";
         case TokenType::WAIT: return "WAIT";
         case TokenType::WIDTH: return "WIDTH";
+        case TokenType::NULL_STMT: return "NULL";
         case TokenType::PLUS: return "PLUS";
         case TokenType::MINUS: return "MINUS";
         case TokenType::MULTIPLY: return "MULTIPLY";
@@ -279,6 +281,7 @@ std::string token_type_name(TokenType t) {
         case TokenType::MOD: return "MOD";
         case TokenType::EQUAL: return "EQUAL";
         case TokenType::NOT_EQUAL: return "NOT_EQUAL";
+        case TokenType::REL_ANY: return "REL_ANY";
         case TokenType::LESS_THAN: return "LESS_THAN";
         case TokenType::GREATER_THAN: return "GREATER_THAN";
         case TokenType::LESS_EQUAL: return "LESS_EQUAL";

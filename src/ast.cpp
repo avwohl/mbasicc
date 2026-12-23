@@ -49,7 +49,7 @@ Expr clone_expr(const Expr& e) {
         }
         else {
             // Should never reach here
-            return make_expr<NumberExpr>(0, 0, 0);
+            return make_expr<NumberExpr>(0.0, 0, 0);
         }
     }, e);
 }

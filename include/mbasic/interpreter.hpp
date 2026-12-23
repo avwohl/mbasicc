@@ -42,7 +42,8 @@ struct InterpreterState {
         std::string filename;
         std::optional<int> line_number;
         bool all = false;      // Keep all variables
-        bool merge = false;    // Merge program
+        bool merge = false;
+        std::optional<Range> deletion;
     };
     std::optional<ChainRequest> chain_request;
 
@@ -50,9 +51,11 @@ struct InterpreterState {
     struct RunRequest {
         std::string filename;
         std::optional<int> start_line;
-        bool keep_variables = false;
+        bool load_only = false;
+        bool merge = false;
     };
     std::optional<RunRequest> run_request;
+    std::optional<Range> delete_request;
 };
 
 // ============================================================================
@@ -65,6 +68,7 @@ public:
 
     // Run entire program
     void run();
+    bool handle_error(const RuntimeError& error);
 
     // Execute one statement (tick)
     bool tick();  // Returns true if still running
@@ -88,14 +92,21 @@ private:
     std::unique_ptr<IOHandler> io_owned_;
     IOHandler* io_;
     InterpreterState state_;
+    int call_depth_ = 0;
 
     // Statement execution
     void execute(Stmt& stmt);
 
     void exec_print(PrintStmt& s);
     void exec_print_using(PrintUsingStmt& s);
-    void exec_lprint(LprintStmt& s);
-    void exec_lprint_using(LprintUsingStmt& s);
+    void print_list(PrintStmt& s, int file, bool prefix = false);
+    int output_channel(const std::optional<Expr>& file);
+    int column(int file);
+    void emit(int file, const std::string& text);
+    int channel(const Value& index);
+    int read_byte(int file, bool consume);
+    void transfer_record(Expr& file, std::optional<Expr>& record, bool write);
+    void align_field(const VariableExpr& dest, const Expr& source, bool right);
     void exec_input(InputStmt& s);
     void exec_line_input(LineInputStmt& s);
     void exec_let(LetStmt& s);
@@ -186,8 +197,6 @@ private:
     Value builtin_space(const std::vector<Value>& args);
     Value builtin_string(const std::vector<Value>& args);
     Value builtin_instr(const std::vector<Value>& args);
-    Value builtin_tab(const std::vector<Value>& args);
-    Value builtin_spc(const std::vector<Value>& args);
     Value builtin_fre(const std::vector<Value>& args);
     Value builtin_pos(const std::vector<Value>& args);
     Value builtin_peek(const std::vector<Value>& args);
@@ -213,7 +222,7 @@ private:
     Value builtin_error_str(const std::vector<Value>& args);
 
     // Helpers
-    void raise_error(int code, const std::string& msg);
+    [[noreturn]] void raise_error(int code, const std::string& msg);
     void advance_pc();
     void jump_to(int line);
 

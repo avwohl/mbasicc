@@ -1,5 +1,6 @@
 #include "mbasic/lexer.hpp"
 #include "mbasic/error.hpp"
+#include "mbasic/value.hpp"
 #include <cctype>
 #include <cstdlib>
 #include <algorithm>
@@ -49,120 +50,28 @@ std::string Lexer::to_lower(const std::string& s) {
 }
 
 Token Lexer::read_number() {
-    int start_line = line_;
-    int start_col = column_;
-    std::string num_str;
-
-    // Check for octal/hex prefix
-    if (current() == '&') {
-        num_str += advance();
-        char next = std::toupper(current());
-
-        if (next == 'H') {
-            // Hexadecimal
-            num_str += advance();
-            while (!at_end() && std::isxdigit(current())) {
-                num_str += advance();
-            }
-            // Parse hex value
-            long value = 0;
-            if (num_str.size() > 2) {
-                value = std::strtol(num_str.c_str() + 2, nullptr, 16);
-            }
-            return Token(TokenType::NUMBER, std::to_string(value), start_line, start_col);
-        } else if (next == 'O') {
-            // Octal with &O prefix
-            num_str += advance();
-            while (!at_end() && current() >= '0' && current() <= '7') {
-                num_str += advance();
-            }
-            long value = 0;
-            if (num_str.size() > 2) {
-                value = std::strtol(num_str.c_str() + 2, nullptr, 8);
-            }
-            return Token(TokenType::NUMBER, std::to_string(value), start_line, start_col);
-        } else if (current() >= '0' && current() <= '7') {
-            // Octal with just & prefix
-            while (!at_end() && current() >= '0' && current() <= '7') {
-                num_str += advance();
-            }
-            long value = 0;
-            if (num_str.size() > 1) {
-                value = std::strtol(num_str.c_str() + 1, nullptr, 8);
-            }
-            return Token(TokenType::NUMBER, std::to_string(value), start_line, start_col);
-        }
-    }
-
-    // Check for leading decimal point (.5 syntax)
-    if (current() == '.' && std::isdigit(peek())) {
-        num_str += advance();  // Consume '.'
-        while (!at_end() && std::isdigit(current())) {
-            num_str += advance();
-        }
-    } else {
-        // Read digits before decimal point
-        while (!at_end() && std::isdigit(current())) {
-            num_str += advance();
-        }
-
-        // Check for decimal point
-        if (current() == '.') {
-            char next = peek();
-            // Allow trailing dot or dot followed by digits
-            if (next == '\0' || std::isdigit(next) || !std::isalnum(next)) {
-                num_str += advance();  // Consume '.'
-                while (!at_end() && std::isdigit(current())) {
-                    num_str += advance();
-                }
-            }
-        }
-    }
-
-    // Check for scientific notation (E or D)
-    if (!at_end() && (std::toupper(current()) == 'E' || std::toupper(current()) == 'D')) {
-        num_str += advance();
-        // Optional sign
-        if (current() == '+' || current() == '-') {
-            num_str += advance();
-        }
-        // Exponent digits
-        if (at_end() || !std::isdigit(current())) {
-            throw LexerError("Invalid number format: " + num_str, start_line, start_col);
-        }
-        while (!at_end() && std::isdigit(current())) {
-            num_str += advance();
-        }
-    }
-
-    // Check for type suffix (! # %)
-    if (!at_end() && (current() == '!' || current() == '#' || current() == '%')) {
-        advance();  // Skip suffix, we don't store it
-    }
-
-    return Token(TokenType::NUMBER, num_str, start_line, start_col);
+    size_t used;
+    Value value = scan_number(std::string_view(source_).substr(pos_), used);
+    Token tok(TokenType::NUMBER, source_.substr(pos_, used), line_, column_);
+    if (current() == '&') tok.value = number_text(value);
+    tok.number = value;
+    for (size_t i = 0; i < used; ++i) advance();
+    return tok;
 }
 
 Token Lexer::read_string() {
-    int start_line = line_;
-    int start_col = column_;
+    int line = line_, column = column_;
+    advance();
+    std::string text;
+    while (!at_end() && current() != '"' && current() != '\n' && current() != '\r')
+        text += advance();
+    if (current() == '"') advance();
+    return Token(TokenType::STRING, text, line, column);
+}
 
-    advance();  // Skip opening quote
-    std::string str_val;
-
-    while (!at_end() && current() != '"') {
-        if (current() == '\n') {
-            throw LexerError("Unterminated string", line_, column_);
-        }
-        str_val += advance();
-    }
-
-    if (at_end()) {
-        throw LexerError("Unterminated string", start_line, start_col);
-    }
-
-    advance();  // Skip closing quote
-    return Token(TokenType::STRING, str_val, start_line, start_col);
+static bool contextual(const std::string& name) {
+    return name == "remark" || name == "as" || name == "base" || name == "all" ||
+           name == "output" || name == "append" || name == "help";
 }
 
 Token Lexer::read_identifier() {
@@ -193,6 +102,20 @@ Token Lexer::read_identifier() {
 
     std::string ident_lower = to_lower(ident);
 
+    if (ident_lower == "go") {
+        skip_whitespace();
+        for (std::string word : {"to", "sub"}) {
+            if (to_lower(source_.substr(pos_, word.size())) == word &&
+                !std::isalpha(static_cast<unsigned char>(peek(word.size())))) {
+                for (size_t i = 0; i < word.size(); ++i) ident += advance();
+                ident_lower += word;
+                break;
+            }
+        }
+    }
+    if (contextual(ident_lower) || ((ident_lower == "tab" || ident_lower == "spc") && current() != '('))
+        return Token(TokenType::IDENTIFIER, ident_lower, start_line, start_col, ident);
+
     // Check if it's a keyword
     if (is_keyword(ident_lower)) {
         Token tok(keyword_type(ident_lower), ident_lower, start_line, start_col);
@@ -216,9 +139,14 @@ Token Lexer::read_identifier() {
         }
     }
 
-    // Regular identifier
+    size_t length = ident_lower.find_first_of("$%#!");
+    if (length == std::string::npos) length = ident_lower.size();
+    auto base = ident_lower.substr(0, length);
+    bool reserved = is_keyword(base) && !contextual(base) && base != "tab" && base != "spc";
+    // Keep the original spelling for token listings. The parser rejects invalid names.
     Token tok(TokenType::IDENTIFIER, ident_lower, start_line, start_col);
     tok.original_case = ident;
+    tok.invalid_name = length > 40 || reserved;
     return tok;
 }
 
@@ -301,7 +229,7 @@ std::vector<Token> Lexer::tokenize() {
             (c == '&' && (std::toupper(peek()) == 'H' ||
                          std::toupper(peek()) == 'O' ||
                          std::isdigit(peek()))) ||
-            (c == '.' && std::isdigit(peek()))) {
+            c == '.') {
             tokens.push_back(read_number());
             at_line_start = false;
             continue;
@@ -317,10 +245,15 @@ std::vector<Token> Lexer::tokenize() {
         // Identifiers and keywords
         if (std::isalpha(c)) {
             Token tok = read_identifier();
-            // Special handling for REM/REMARK - read rest as comment
-            if (tok.type == TokenType::REM || tok.type == TokenType::REMARK) {
-                std::string comment = read_comment();
-                tok.value = comment;
+            if (tok.type == TokenType::REM) tok.value = read_comment();
+            if (tok.type == TokenType::DATA) {
+                tok.value.clear();
+                bool quoted = false;
+                while (!at_end() && current() != '\n' && current() != '\r') {
+                    if (current() == ':' && !quoted) break;
+                    if (current() == '"') quoted = !quoted;
+                    tok.value += advance();
+                }
             }
             tokens.push_back(tok);
             at_line_start = false;
@@ -383,10 +316,12 @@ std::vector<Token> Lexer::tokenize() {
                     tokens.push_back(Token(TokenType::GREATER_THAN, ">", start_line, start_col));
                 }
                 break;
+            case '[':
             case '(':
                 tokens.push_back(Token(TokenType::LPAREN, "(", start_line, start_col));
                 advance();
                 break;
+            case ']':
             case ')':
                 tokens.push_back(Token(TokenType::RPAREN, ")", start_line, start_col));
                 advance();

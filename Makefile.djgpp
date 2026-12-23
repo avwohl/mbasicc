@@ -15,7 +15,7 @@
 #   make -f Makefile.djgpp clean     # Remove build artifacts
 #
 # Native build under FreeDOS:
-#   Override CXX, e.g.: make -f Makefile.djgpp CXX=gpp
+#   make -f Makefile.djgpp CXX=gpp
 #
 # The output mbasicc.exe is a self-contained DJGPP COFF executable that
 # bundles the CWSDPMI DPMI host (or expects cwsdpmi.exe alongside it).
@@ -25,22 +25,19 @@ CROSS_PREFIX ?= i586-pc-msdosdjgpp-
 CXX := $(CROSS_PREFIX)g++
 AR  := $(CROSS_PREFIX)ar
 
-# DJGPP gcc supports C++17 from gcc 7+ (current builds ship gcc 12).
-# -DMBASIC_NO_EDITLINE selects the std::getline fallback path in readline.cpp,
-# avoiding any editline/readline dependency.
-# -std=gnu++17 (rather than -std=c++17) is required so that DJGPP's <dir.h>
-# exposes findfirst/findnext - strict ANSI mode hides them.
+# The FreeDOS build uses std::getline. GNU C++17 enables findfirst and findnext in <dir.h>.
 CXXFLAGS := -std=gnu++17 -Wall -Wextra -Wpedantic -O2 -DMBASIC_NO_EDITLINE
 INCLUDES := -Iinclude
 
-# Source files - identical set to the POSIX build, just compiled differently.
-LIB_CORE_SRCS := src/value.cpp src/tokens.cpp src/lexer.cpp src/error.cpp \
-                 src/ast.cpp src/parser.cpp src/runtime.cpp src/interpreter.cpp
-LIB_IO_SRCS   := src/console_io.cpp src/file_handler.cpp src/readline.cpp
+# Use the same sources as the POSIX build.
+LIB_CORE_SRCS := src/value.cpp src/math_521.cpp src/tokens.cpp src/lexer.cpp src/error.cpp \
+                 src/ast.cpp src/parser.cpp src/runtime.cpp src/program_io.cpp \
+                 src/interpreter.cpp src/interpreter_io.cpp src/print.cpp \
+                 src/console_io.cpp
+LIB_IO_SRCS   := src/file_handler.cpp src/readline.cpp
 MAIN_SRC      := src/main.cpp
 
-# DJGPP build objects live in a separate directory so they don't collide with
-# any host-built .o files in src/.
+# Keep DJGPP object files separate from host object files in src/.
 BUILDDIR := build/djgpp
 
 LIB_CORE_OBJS := $(patsubst src/%.cpp,$(BUILDDIR)/%.o,$(LIB_CORE_SRCS))

@@ -36,7 +36,7 @@ class RuntimeError : public MBasicError {
 public:
     int error_code;
 
-    RuntimeError(int code, const std::string& msg, int l = 0)
+    RuntimeError(int code, const std::string& msg, int l = -1)
         : MBasicError(msg, l, 0), error_code(code) {}
 };
 
@@ -62,6 +62,7 @@ namespace ErrorCode {
     constexpr int UNDEFINED_USER_FUNCTION = 18;
     constexpr int NO_RESUME = 19;
     constexpr int RESUME_WITHOUT_ERROR = 20;
+    constexpr int UNPRINTABLE = 21;
     constexpr int MISSING_OPERAND = 22;
     constexpr int LINE_BUFFER_OVERFLOW = 23;
     constexpr int FOR_WITHOUT_NEXT = 26;
@@ -96,7 +97,7 @@ inline std::string error_message(int code) {
         case ErrorCode::OUT_OF_MEMORY: return "Out of memory";
         case ErrorCode::UNDEFINED_LINE: return "Undefined line number";
         case ErrorCode::SUBSCRIPT_OUT_OF_RANGE: return "Subscript out of range";
-        case ErrorCode::DUPLICATE_DEFINITION: return "Duplicate definition";
+        case ErrorCode::DUPLICATE_DEFINITION: return "Duplicate Definition";
         case ErrorCode::DIVISION_BY_ZERO: return "Division by zero";
         case ErrorCode::ILLEGAL_DIRECT: return "Illegal direct";
         case ErrorCode::TYPE_MISMATCH: return "Type mismatch";
@@ -109,7 +110,7 @@ inline std::string error_message(int code) {
         case ErrorCode::RESUME_WITHOUT_ERROR: return "RESUME without error";
         case ErrorCode::MISSING_OPERAND: return "Missing operand";
         case ErrorCode::LINE_BUFFER_OVERFLOW: return "Line buffer overflow";
-        case ErrorCode::FOR_WITHOUT_NEXT: return "FOR without NEXT";
+        case ErrorCode::FOR_WITHOUT_NEXT: return "FOR Without NEXT";
         case ErrorCode::WHILE_WITHOUT_WEND: return "WHILE without WEND";
         case ErrorCode::WEND_WITHOUT_WHILE: return "WEND without WHILE";
         case ErrorCode::FILE_NOT_FOUND: return "File not found";
@@ -122,12 +123,16 @@ inline std::string error_message(int code) {
         case ErrorCode::BAD_FILE_NAME: return "Bad file name";
         case ErrorCode::DIRECT_STATEMENT_IN_FILE: return "Direct statement in file";
         case ErrorCode::TOO_MANY_FILES: return "Too many files";
-        case ErrorCode::FIELD_OVERFLOW: return "Field overflow";
+        case ErrorCode::FIELD_OVERFLOW: return "FIELD overflow";
         case ErrorCode::INTERNAL_ERROR: return "Internal error";
         case ErrorCode::DISK_IO_ERROR: return "Disk I/O error";
         case ErrorCode::FILE_ALREADY_EXISTS: return "File already exists";
-        default: return "Unknown error";
+        default: return "Unprintable error";
     }
+}
+
+[[noreturn]] inline void fail(int code, int line = -1) {
+    throw RuntimeError(code, error_message(code), line);
 }
 
 } // namespace mbasic

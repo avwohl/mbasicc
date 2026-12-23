@@ -6,6 +6,7 @@
 #include <variant>
 #include <string>
 #include "tokens.hpp"
+#include "program_io.hpp"
 #include "value.hpp"
 
 namespace mbasic {
@@ -41,10 +42,10 @@ Expr make_expr(Args&&... args) {
 // ============================================================================
 
 struct NumberExpr {
-    double value;
+    Value value;
     int line, column;
 
-    NumberExpr(double v, int l, int c) : value(v), line(l), column(c) {}
+    NumberExpr(Value v, int l, int c) : value(v), line(l), column(c) {}
 };
 
 struct StringExpr {
@@ -144,6 +145,7 @@ struct RandomizeStmt;
 struct TronStmt;
 struct TroffStmt;
 struct WidthStmt;
+struct NullStmt;
 struct PokeStmt;
 struct ErrorStmt;
 struct OnErrorStmt;
@@ -166,6 +168,7 @@ struct KillStmt;
 struct NameStmt;
 struct MergeStmt;
 struct RunStmt;
+struct DeleteStmt;
 
 // Statement variant
 using Stmt = std::variant<
@@ -204,6 +207,7 @@ using Stmt = std::variant<
     std::unique_ptr<TronStmt>,
     std::unique_ptr<TroffStmt>,
     std::unique_ptr<WidthStmt>,
+    std::unique_ptr<NullStmt>,
     std::unique_ptr<PokeStmt>,
     std::unique_ptr<ErrorStmt>,
     std::unique_ptr<OnErrorStmt>,
@@ -225,7 +229,8 @@ using Stmt = std::variant<
     std::unique_ptr<KillStmt>,
     std::unique_ptr<NameStmt>,
     std::unique_ptr<MergeStmt>,
-    std::unique_ptr<RunStmt>
+    std::unique_ptr<RunStmt>,
+    std::unique_ptr<DeleteStmt>
 >;
 
 // Helper to create statement nodes
@@ -247,35 +252,34 @@ struct StmtInfo {
 };
 
 struct PrintStmt : StmtInfo {
+    bool invalid_separator = false;
     std::vector<Expr> expressions;
     std::vector<char> separators;  // ';', ',', or '\0' for newline
     std::optional<Expr> file_number;
 };
 
 struct PrintUsingStmt : StmtInfo {
+    PrintStmt prefix;
+    bool suppress_newline = false;
+    bool invalid_separator = false;
     Expr format_string;
     std::vector<Expr> expressions;
     std::optional<Expr> file_number;
 };
 
-struct LprintStmt : StmtInfo {
-    std::vector<Expr> expressions;
-    std::vector<char> separators;
-};
-
-struct LprintUsingStmt : StmtInfo {
-    Expr format_string;
-    std::vector<Expr> expressions;
-};
+struct LprintStmt : PrintStmt {};
+struct LprintUsingStmt : PrintUsingStmt {};
 
 struct InputStmt : StmtInfo {
     std::optional<Expr> prompt;
     std::vector<std::variant<VariableExpr, ArrayAccessExpr>> variables;
     std::optional<Expr> file_number;
     bool suppress_question = false;
+    bool same_line = false;
 };
 
 struct LineInputStmt : StmtInfo {
+    bool same_line = false;
     std::optional<Expr> prompt;
     VariableExpr variable;
     std::optional<Expr> file_number;
@@ -292,6 +296,8 @@ struct IfStmt : StmtInfo {
     std::optional<int> then_line;  // IF...THEN line_number
     std::vector<Stmt> else_stmts;
     std::optional<int> else_line;
+    int then_slot = -1;
+    int else_slot = -1;
 };
 
 struct ForStmt : StmtInfo {
@@ -366,7 +372,7 @@ struct DefTypeStmt : StmtInfo {
     std::vector<std::pair<char, char>> ranges;  // e.g., ('A', 'Z')
 };
 
-struct EndStmt : StmtInfo {};
+struct EndStmt : StmtInfo { bool system = false; };
 
 struct ClsStmt : StmtInfo {};
 
@@ -402,6 +408,10 @@ struct TronStmt : StmtInfo {};
 
 struct TroffStmt : StmtInfo {};
 
+struct NullStmt : StmtInfo {
+    Expr count;
+};
+
 struct WidthStmt : StmtInfo {
     Expr width;
     std::optional<Expr> file_number;
@@ -433,6 +443,7 @@ enum class FileMode { INPUT, OUTPUT, APPEND, RANDOM };
 struct OpenStmt : StmtInfo {
     Expr filename;
     FileMode mode = FileMode::INPUT;
+    std::optional<Expr> mode_expr;
     Expr file_number;
     std::optional<Expr> record_length;
 };
@@ -480,7 +491,7 @@ struct ChainStmt : StmtInfo {
     std::optional<Expr> line_number;
     bool all = false;
     bool merge = false;
-    bool delete_lines = false;
+    std::optional<Range> deletion;
 };
 
 struct CommonStmt : StmtInfo {
@@ -523,10 +534,14 @@ struct MergeStmt : StmtInfo {
     Expr filename;
 };
 
+struct DeleteStmt : StmtInfo {
+    Range range;
+};
+
 struct RunStmt : StmtInfo {
     std::optional<Expr> filename;       // RUN "file" - load and run
     std::optional<int> start_line;      // RUN 100 or RUN "file",100 - start at line
-    bool keep_variables = false;        // RUN "file",R - keep variables
+    bool load_only = false;
 };
 
 // ============================================================================

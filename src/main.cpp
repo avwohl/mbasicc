@@ -2,6 +2,11 @@
 #include <fstream>
 #include <sstream>
 #include <map>
+#include <iomanip>
+#include "mbasic/program_io.hpp"
+#if !defined(__DJGPP__)
+#include <filesystem>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -66,863 +71,323 @@ void print_program(const mbasic::Program& program) {
     }
 }
 
-void run_program(const std::string& source) {
-    auto program = mbasic::parse(source);
+namespace {
+using namespace mbasic;
 
-    auto runtime = std::make_unique<mbasic::Runtime>();
-    runtime->load(program);
-
-    auto interp = std::make_unique<mbasic::Interpreter>(*runtime);
-    interp->run();
-
-    // Check for runtime errors that weren't handled by ON ERROR
-    if (interp->state().error) {
-        const auto& err = *interp->state().error;
-        std::cerr << "?" << err.message << " in " << err.pc.line << "\n";
-        return;
+Program compile_listing(const Listing& lines) {
+    Program program;
+    for (const auto& [n, text] : lines) {
+        Line line;
+        try {
+            auto parsed = Parser(tokenize(text + "\n"), true).parse();
+            line = std::move(parsed.lines.at(0));
+        } catch (const MBasicError&) {
+            // An unreachable syntax error must not prevent RUN.
+            line.line_number = n;
+            auto error = std::make_unique<ErrorStmt>();
+            error->error_code = make_expr<NumberExpr>(double(ErrorCode::SYNTAX_ERROR), n, 1);
+            line.statements.emplace_back(std::move(error));
+        }
+        line.source_text = text;
+        program.lines.push_back(std::move(line));
     }
-
-    // Handle RUN requests (RUN "filename")
-    while (interp->state().run_request) {
-        auto run_req = *interp->state().run_request;
-
-        // Load the new program
-        std::string filename = run_req.filename;
-        // Add .bas extension if not present
-        if (filename.find('.') == std::string::npos) {
-            filename += ".bas";
-        }
-
-        std::ifstream file(filename);
-        if (!file) {
-            std::cerr << "?File not found: " << filename << "\n";
-            return;
-        }
-
-        std::stringstream buffer;
-        buffer << file.rdbuf();
-        std::string new_source = buffer.str();
-
-        program = mbasic::parse(new_source);
-        runtime = std::make_unique<mbasic::Runtime>();
-        runtime->load(program);
-
-        interp = std::make_unique<mbasic::Interpreter>(*runtime);
-
-        // If a start line was specified, jump to it
-        if (run_req.start_line) {
-            mbasic::PC target = runtime->statements.find_line(*run_req.start_line);
-            if (target.line != 0) {
-                runtime->pc = target;
-            }
-        }
-
-        interp->run();
-
-        // Check for runtime errors after RUN
-        if (interp->state().error) {
-            const auto& err = *interp->state().error;
-            std::cerr << "?" << err.message << " in " << err.pc.line << "\n";
-            return;
-        }
-    }
+    return program;
 }
 
-// Interactive REPL
-class BasicSession {
-public:
-    std::map<int, std::string> program_lines;
-    std::unique_ptr<mbasic::Runtime> runtime;
-    std::unique_ptr<mbasic::Interpreter> interpreter;
+struct BasicSession {
+    Listing lines;
+    Program program;
+    Program direct;
+    Runtime runtime;
+    ConsoleIO io;
+    std::optional<PC> continuation;
+    std::optional<int> current;
+    int increment = 10;
 
-    std::string build_source() const {
-        std::stringstream ss;
-        for (const auto& [num, text] : program_lines) {
-            ss << text << "\n";
-        }
-        return ss.str();
+    void edited() {
+        continuation.reset();
+        runtime.clear();
+        runtime.statements = StatementTable{};
+        runtime.pc = PC::halted();
+        program = Program{};
     }
 
-    void list(int start = 0, int end = 65535) {
-        for (const auto& [num, text] : program_lines) {
-            if (num >= start && num <= end) {
-                std::cout << text << "\n";
+    void enter(const std::string& text) {
+        current = edit_line(lines, text);
+        edited();
+    }
+
+    void install(Program next, std::optional<int> start = {}) {
+        continuation.reset();
+        program = std::move(next);
+        runtime.load(program);
+        runtime.direct_mode = false;
+        if (start) {
+            runtime.pc = runtime.statements.find_line(*start);
+            if (!runtime.pc.is_running()) {
+                runtime.pc.line = -1;
+                fail(ErrorCode::UNDEFINED_LINE);
             }
         }
     }
 
-    void new_program() {
-        program_lines.clear();
+    void transfer(const InterpreterState& state) {
+        const auto& chain = state.chain_request;
+        const auto& run = state.run_request;
+        bool merge = chain ? chain->merge : run->merge;
+        Listing next = merge ? lines : Listing{};
+        read_program(next, chain ? chain->filename : run->filename,
+                     merge, chain ? chain->deletion : std::nullopt);
+        auto parsed = compile_listing(next);
+        if (chain) runtime.retain_common(program, chain->all, merge);
+        else runtime.reset();
+        lines = std::move(next);
+        current = lines.empty() ? std::optional<int>{} : lines.rbegin()->first;
+        install(std::move(parsed), chain ? chain->line_number : run->start_line);
+        if (run && run->load_only) runtime.pc = PC::halted();
+    }
+
+    bool execute() {
+        while (runtime.pc.is_running()) {
+            Interpreter interp(runtime, &io);
+            interp.run();
+            const auto& state = interp.state();
+            if (runtime.cleared) {
+                continuation.reset();
+                runtime.cleared = false;
+            }
+            if (state.chain_request || state.run_request || state.delete_request) {
+                try {
+                    if (state.delete_request) {
+                        delete_lines(lines, *state.delete_request);
+                        edited();
+                        return true;
+                    }
+                    transfer(state);
+                    continue;
+                } catch (const RuntimeError& error) {
+                    if (interp.handle_error(error)) continue;
+                }
+            }
+            if (state.error) {
+                auto& error = *state.error;
+                if (io.get_column()) io.print("\n");
+                std::cerr << "?" << error.message;
+                if (error.pc.line >= 0) std::cerr << " in " << error.pc.line;
+                std::cerr << "\n";
+                return false;
+            }
+            if (runtime.pc.reason == StopReason::STOP && runtime.pc.line >= 0) {
+                io.print("Break in " + std::to_string(runtime.pc.line) + "\n");
+                continuation = runtime.statements.next(runtime.pc);
+            }
+        }
+        return true;
+    }
+
+    bool run(std::optional<int> start = {}) {
+        auto next = compile_listing(lines);
         runtime.reset();
-        interpreter.reset();
+        install(std::move(next), start);
+        return execute();
     }
 
-    bool run() {
-        try {
-            std::string source = build_source();
-            if (source.empty()) {
-                return true;
-            }
-
-            auto program = mbasic::parse(source);
-            runtime = std::make_unique<mbasic::Runtime>();
-            runtime->load(program);
-
-            interpreter = std::make_unique<mbasic::Interpreter>(*runtime);
-            interpreter->run();
-
-            // Check for runtime errors
-            if (interpreter->state().error) {
-                const auto& err = *interpreter->state().error;
-                std::cerr << "?" << err.message << " in " << err.pc.line << "\n";
-                return false;
-            }
-
-            // Check for CHAIN request
-            while (interpreter->state().chain_request) {
-                auto chain_req = *interpreter->state().chain_request;
-
-                // Save variables based on CHAIN options
-                std::unordered_map<std::string, mbasic::Value> saved_vars;
-                if (chain_req.all) {
-                    // Save all variables - need to iterate through runtime
-                    // For now, we'll use common_vars as a simplification
-                    for (const auto& var_name : runtime->common_vars) {
-                        if (runtime->has_variable(var_name)) {
-                            saved_vars[var_name] = runtime->get_variable(var_name);
-                        }
-                    }
-                } else {
-                    // Save only COMMON variables
-                    for (const auto& var_name : runtime->common_vars) {
-                        if (runtime->has_variable(var_name)) {
-                            saved_vars[var_name] = runtime->get_variable(var_name);
-                        }
-                    }
-                }
-
-                // Load the new program
-                std::string filename = chain_req.filename;
-                // Add .bas extension if not present
-                if (filename.find('.') == std::string::npos) {
-                    filename += ".bas";
-                }
-
-                if (chain_req.merge) {
-                    // Merge: keep existing lines, add/replace from new file
-                    std::ifstream file(filename);
-                    if (!file) {
-                        std::cerr << "?File not found: " << filename << "\n";
-                        return false;
-                    }
-                    std::string line;
-                    while (std::getline(file, line)) {
-                        size_t i = 0;
-                        while (i < line.size() && std::isspace(line[i])) i++;
-                        if (i >= line.size() || !std::isdigit(line[i])) continue;
-                        int line_num = 0;
-                        while (i < line.size() && std::isdigit(line[i])) {
-                            line_num = line_num * 10 + (line[i] - '0');
-                            i++;
-                        }
-                        program_lines[line_num] = line;
-                    }
-                } else {
-                    // Replace: clear and load new
-                    if (!load(filename)) {
-                        return false;
-                    }
-                }
-
-                // Rebuild and run
-                source = build_source();
-                if (source.empty()) {
-                    return true;
-                }
-
-                program = mbasic::parse(source);
-                runtime = std::make_unique<mbasic::Runtime>();
-                runtime->load(program);
-
-                // Restore saved variables
-                for (const auto& [name, value] : saved_vars) {
-                    runtime->set_variable(name, value);
-                }
-
-                interpreter = std::make_unique<mbasic::Interpreter>(*runtime);
-
-                // If a start line was specified, jump to it
-                if (chain_req.line_number) {
-                    // Find the PC for that line
-                    mbasic::PC target = runtime->statements.find_line(*chain_req.line_number);
-                    if (target.line != 0) {
-                        runtime->pc = target;
-                    }
-                }
-
-                interpreter->run();
-
-                // Check for runtime errors after CHAIN
-                if (interpreter->state().error) {
-                    const auto& err = *interpreter->state().error;
-                    std::cerr << "?" << err.message << " in " << err.pc.line << "\n";
-                    return false;
-                }
-            }
-
-            // Check for RUN request (RUN "filename")
-            while (interpreter->state().run_request) {
-                auto run_req = *interpreter->state().run_request;
-
-                // Load the new program
-                std::string filename = run_req.filename;
-                // Add .bas extension if not present
-                if (filename.find('.') == std::string::npos) {
-                    filename += ".bas";
-                }
-
-                if (!load(filename)) {
-                    return false;
-                }
-
-                // Rebuild and run
-                source = build_source();
-                if (source.empty()) {
-                    return true;
-                }
-
-                program = mbasic::parse(source);
-                runtime = std::make_unique<mbasic::Runtime>();
-                runtime->load(program);
-
-                interpreter = std::make_unique<mbasic::Interpreter>(*runtime);
-
-                // If a start line was specified, jump to it
-                if (run_req.start_line) {
-                    mbasic::PC target = runtime->statements.find_line(*run_req.start_line);
-                    if (target.line != 0) {
-                        runtime->pc = target;
-                    }
-                }
-
-                interpreter->run();
-
-                // Check for runtime errors after RUN
-                if (interpreter->state().error) {
-                    const auto& err = *interpreter->state().error;
-                    std::cerr << "?" << err.message << " in " << err.pc.line << "\n";
-                    return false;
-                }
-            }
-
-            return true;
-        } catch (const mbasic::ParseError& e) {
-            std::cerr << "?" << e.what() << "\n";
-            return false;
-        } catch (const mbasic::RuntimeError& e) {
-            std::cerr << "?" << e.what() << "\n";
-            return false;
-        }
+    void resume() {
+        if (!continuation) fail(ErrorCode::CANT_CONTINUE);
+        runtime.direct_mode = false;
+        runtime.pc = *continuation;
+        continuation.reset();
+        execute();
     }
 
-    bool load(const std::string& filename) {
-        std::ifstream file(filename);
-        if (!file) {
-            std::cerr << "?File not found: " << filename << "\n";
-            return false;
+    void immediate(const std::string& text) {
+        if (program.lines.empty() && !lines.empty()) {
+            program = compile_listing(lines);
+            runtime.load(program);
         }
-
-        new_program();
-
-        std::string line;
-        while (std::getline(file, line)) {
-            // Extract line number
-            size_t i = 0;
-            while (i < line.size() && std::isspace(line[i])) i++;
-            if (i >= line.size()) continue;  // Skip empty lines
-            if (!std::isdigit(line[i])) {
-                // Non-empty line without line number is a direct statement
-                std::cerr << "?" << mbasic::error_message(mbasic::ErrorCode::DIRECT_STATEMENT_IN_FILE) << "\n";
-                new_program();  // Clear partially loaded program
-                return false;
-            }
-
-            int line_num = 0;
-            while (i < line.size() && std::isdigit(line[i])) {
-                line_num = line_num * 10 + (line[i] - '0');
-                i++;
-            }
-            program_lines[line_num] = line;
-        }
-        return true;
-    }
-
-    bool save(const std::string& filename) {
-        std::ofstream file(filename);
-        if (!file) {
-            std::cerr << "?Cannot write to file: " << filename << "\n";
-            return false;
-        }
-
-        for (const auto& [num, text] : program_lines) {
-            file << text << "\n";
-        }
-        return true;
-    }
-
-    bool cont() {
-        // Continue execution from where it stopped
-        if (!interpreter || !runtime) {
-            std::cerr << "?" << mbasic::error_message(mbasic::ErrorCode::CANT_CONTINUE) << "\n";
-            return false;
-        }
-        if (runtime->pc.is_running()) {
-            std::cerr << "?" << mbasic::error_message(mbasic::ErrorCode::CANT_CONTINUE) << "\n";
-            return false;
-        }
-        // Check if stopped (not ended)
-        if (runtime->pc.reason == mbasic::StopReason::END) {
-            std::cerr << "?" << mbasic::error_message(mbasic::ErrorCode::CANT_CONTINUE) << "\n";
-            return false;
-        }
-        try {
-            // Reset to running and continue
-            runtime->pc.reason = mbasic::StopReason::RUNNING;
-            interpreter->run();
-
-            // Check for runtime errors
-            if (interpreter->state().error) {
-                const auto& err = *interpreter->state().error;
-                std::cerr << "?" << err.message << " in " << err.pc.line << "\n";
-                return false;
-            }
-            return true;
-        } catch (const mbasic::RuntimeError& e) {
-            std::cerr << "?" << e.what() << "\n";
-            return false;
-        }
-    }
-
-    void delete_lines(int start, int end) {
-        // Delete lines in range [start, end]
-        auto it = program_lines.lower_bound(start);
-        while (it != program_lines.end() && it->first <= end) {
-            it = program_lines.erase(it);
-        }
-    }
-
-    void renum(int new_start = 10, int old_start = 0, int increment = 10) {
-        // Build mapping from old line numbers to new line numbers
-        std::map<int, int> line_map;
-        int new_num = new_start;
-        for (const auto& [old_num, text] : program_lines) {
-            if (old_num >= old_start) {
-                line_map[old_num] = new_num;
-                new_num += increment;
-            } else {
-                line_map[old_num] = old_num;  // Keep lines before old_start unchanged
-            }
-        }
-
-        // Create new program with renumbered lines
-        std::map<int, std::string> new_lines;
-        for (const auto& [old_num, text] : program_lines) {
-            int target_num = line_map[old_num];
-
-            // Update line number references in the code (GOTO, GOSUB, THEN, etc.)
-            std::string new_text = update_line_references(text, line_map, target_num);
-            new_lines[target_num] = new_text;
-        }
-        program_lines = std::move(new_lines);
-    }
-
-private:
-    std::string update_line_references(const std::string& text,
-                                       const std::map<int, int>& line_map,
-                                       int new_line_num) {
-        std::string result;
-        size_t i = 0;
-
-        // First, update the line number at the start
-        while (i < text.size() && std::isspace(text[i])) {
-            result += text[i++];
-        }
-        // Skip old line number
-        while (i < text.size() && std::isdigit(text[i])) i++;
-        // Add new line number
-        result += std::to_string(new_line_num);
-
-        // Process the rest of the line, looking for keywords that take line numbers
-        bool in_string = false;
-        while (i < text.size()) {
-            if (text[i] == '"') {
-                in_string = !in_string;
-                result += text[i++];
-                continue;
-            }
-            if (in_string) {
-                result += text[i++];
-                continue;
-            }
-
-            // Check for keywords followed by line numbers
-            bool found_keyword = false;
-            for (const char* kw : {"GOTO", "GOSUB", "THEN", "ELSE", "RESTORE", "RESUME", "RUN", "LIST", "DELETE", "RENUM", "ERL"}) {
-                size_t kwlen = strlen(kw);
-                if (i + kwlen <= text.size()) {
-                    std::string word;
-                    for (size_t j = 0; j < kwlen; j++) {
-                        word += std::toupper(text[i + j]);
-                    }
-                    if (word == kw) {
-                        // Check it's not part of a longer identifier
-                        if (i + kwlen >= text.size() || !std::isalnum(text[i + kwlen])) {
-                            result += text.substr(i, kwlen);
-                            i += kwlen;
-                            // Skip whitespace
-                            while (i < text.size() && std::isspace(text[i])) {
-                                result += text[i++];
-                            }
-                            // Now look for line number(s)
-                            while (i < text.size()) {
-                                if (std::isdigit(text[i])) {
-                                    // Parse the line number
-                                    int line_num = 0;
-                                    size_t start = i;
-                                    while (i < text.size() && std::isdigit(text[i])) {
-                                        line_num = line_num * 10 + (text[i] - '0');
-                                        i++;
-                                    }
-                                    // Map to new number if it exists
-                                    auto it = line_map.find(line_num);
-                                    if (it != line_map.end()) {
-                                        result += std::to_string(it->second);
-                                    } else {
-                                        result += text.substr(start, i - start);
-                                    }
-                                    // Check for comma (ON GOTO/GOSUB lists)
-                                    while (i < text.size() && std::isspace(text[i])) {
-                                        result += text[i++];
-                                    }
-                                    if (i < text.size() && text[i] == ',') {
-                                        result += text[i++];
-                                        while (i < text.size() && std::isspace(text[i])) {
-                                            result += text[i++];
-                                        }
-                                        continue;  // Look for next line number
-                                    }
-                                }
-                                break;
-                            }
-                            found_keyword = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!found_keyword) {
-                result += text[i++];
-            }
-        }
-        return result;
+        auto parsed = parse("0 " + text + "\n");
+        if (parsed.lines.empty() || parsed.lines[0].statements.empty()) return;
+        direct = std::move(parsed);
+        runtime.statements.set_direct(direct.lines.front());
+        runtime.direct_mode = true;
+        runtime.pc = PC::running_at(-1,0);
+        execute();
+        runtime.direct_mode = false;
     }
 };
+
+std::vector<std::string> arguments(std::string s, size_t limit) {
+    std::vector<std::string> result;
+    while (true) {
+        size_t comma = s.find(',');
+        auto arg = s.substr(0,comma);
+        if (arg.find_first_not_of(" \t") == std::string::npos) arg.clear();
+        result.push_back(arg);
+        if (comma == std::string::npos) break;
+        if (result.size() == limit) fail(ErrorCode::SYNTAX_ERROR);
+        s.erase(0, comma+1);
+    }
+    return result;
+}
+
+std::string file_argument(const std::string& text, bool save) {
+    std::istringstream in(text);
+    std::string name;
+    if (in.peek() == '"') {
+        if (!std::getline(in.ignore(), name, '"') || in.eof()) fail(ErrorCode::SYNTAX_ERROR);
+    } else {
+        std::getline(in, name, ',');
+        if (!in.eof()) in.unget();
+    }
+    in >> std::ws;
+    if (!in.eof()) {
+        char comma, option;
+        if (!save || !(in >> comma >> option) || comma != ',' || !(in >> std::ws).eof())
+            fail(ErrorCode::SYNTAX_ERROR);
+        if (std::toupper(option) == 'P') fail(ErrorCode::BAD_FILE_MODE);
+        if (std::toupper(option) != 'A') fail(ErrorCode::SYNTAX_ERROR);
+    }
+    if (name.empty()) fail(ErrorCode::BAD_FILE_NAME);
+    return name;
+}
+
+#if !defined(__DJGPP__)
+bool wildcard(const std::string& name, const std::string& pattern) {
+    size_t star = std::string::npos, retry = 0, i = 0, j = 0;
+    while (i < name.size()) {
+        if (j < pattern.size() && pattern[j] == '*') {
+            star = j++;
+            retry = i;
+        } else if (j < pattern.size() && (pattern[j] == '?' ||
+                   std::toupper((unsigned char)pattern[j]) == std::toupper((unsigned char)name[i]))) {
+            ++i;
+            ++j;
+        } else if (star != std::string::npos) {
+            j = star + 1;
+            i = ++retry;
+        } else return false;
+    }
+    return pattern.find_first_not_of('*', j) == std::string::npos;
+}
+#endif
+
+void list_files(const std::string& pattern) {
+#if defined(__DJGPP__)
+    struct ffblk ff;
+    int done = findfirst(pattern.c_str(), &ff, FA_RDONLY | FA_ARCH);
+    while (!done) {
+        std::cout << ff.ff_name << "\n";
+        done = findnext(&ff);
+    }
+#else
+    namespace fs = std::filesystem;
+    fs::path path(pattern);
+    auto dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    std::set<std::string> names;
+    for (auto& entry : fs::directory_iterator(dir)) {
+        auto name = entry.path().filename().string();
+        if (entry.is_regular_file() && wildcard(name, path.filename().string())) names.insert(name);
+    }
+    for (const auto& name : names) std::cout << name << "\n";
+#endif
+}
+
+void command(BasicSession& session, const std::string& line) {
+    size_t start = line.find_first_not_of(" \t");
+    if (start == std::string::npos) return;
+    if (std::isdigit(static_cast<unsigned char>(line[start]))) {
+        session.enter(line);
+        return;
+    }
+    size_t pos = line.find_first_of(" \t", start);
+    std::string word = line.substr(start, pos-start);
+    for (char& c : word) c = std::toupper(static_cast<unsigned char>(c));
+    pos = line.find_first_not_of(" \t", pos);
+    auto rest = pos == std::string::npos ? "" : line.substr(pos);
+    auto& lines = session.lines;
+    if (word == "SYSTEM" || word == "QUIT" || word == "EXIT") {
+        session.runtime.system_exit = true;
+    } else if (word == "NEW" && rest.empty()) {
+        lines.clear();
+        session.current.reset();
+        session.edited();
+    } else if (word == "RUN" && rest.empty()) {
+        session.run();
+    } else if (word == "RUN" && std::isdigit(static_cast<unsigned char>(rest.front()))) {
+        session.run(line_number(rest));
+    } else if (word == "CONT" && rest.empty()) {
+        session.resume();
+    } else if (word == "LIST" || word == "LLIST" || word == "DELETE") {
+        auto range = line_range(rest, session.current, word == "DELETE");
+        if (word == "DELETE") {
+            delete_lines(lines, range);
+            session.edited();
+        } else {
+            for (auto it = lines.lower_bound(range.first); it != lines.end() && it->first <= range.second; ++it)
+                std::cout << it->second << "\n";
+        }
+    } else if (word == "SAVE") {
+        save_program(lines, file_argument(rest, true));
+    } else if (word == "FILES") {
+        list_files(rest.empty() ? "*" : file_argument(rest, false));
+    } else if (word == "AUTO") {
+        auto args = arguments(rest, 2);
+        int n = args[0].empty() ? 10 : line_number(args[0], session.current);
+        int step = args.size() == 1 ? 10 : args[1].empty() ? session.increment : line_number(args[1]);
+        if (step == 0) fail(ErrorCode::ILLEGAL_FUNCTION_CALL);
+        session.increment = step;
+        while (n <= 65529) {
+            auto prefix = std::to_string(n) + " ";
+            auto text = read_line(prefix.c_str());
+            if (text.empty() || text == "\x04") break;
+            session.enter(prefix + text);
+            n += step;
+        }
+    } else if (word == "EDIT") {
+        int n = line_number(rest, session.current);
+        if (!lines.count(n)) fail(ErrorCode::UNDEFINED_LINE);
+        auto text = read_line_prefilled("", lines.at(n));
+        if (text == "\x04") return;
+        if (text.empty() || !std::isdigit(static_cast<unsigned char>(text.front())))
+            text = std::to_string(n) + " " + text;
+        int updated = edit_line(lines, text);
+        if (n != updated) lines.erase(n);
+        session.current = updated;
+        session.edited();
+    } else if (word == "RENUM") {
+        auto args = arguments(rest, 3);
+        args.resize(3);
+        int first = args[0].empty() ? 10 : line_number(args[0]);
+        int old = args[1].empty() ? 0 : line_number(args[1]);
+        int step = args[2].empty() ? 10 : line_number(args[2]);
+        renumber(lines, first, old, step);
+        if (!lines.empty()) session.current = lines.rbegin()->first;
+        session.edited();
+    } else if ((word == "LOAD" || word == "RUN" || word == "MERGE") &&
+               !rest.empty() && rest[0] != '"' && rest.find('$') == std::string::npos) {
+        // Also accept an unquoted host path.
+        auto comma = rest.find(',');
+        session.immediate(word + " \"" + rest.substr(0,comma) + "\"" +
+                          (comma == std::string::npos ? "" : rest.substr(comma)));
+    } else {
+        session.immediate(line);
+    }
+}
+} // namespace
 
 void run_repl() {
     std::cout << "MBASIC 5.21 Interpreter (C++ Edition)\n";
     std::cout << "Copyright (c) 2025. Type SYSTEM to exit.\n\n";
-
     BasicSession session;
-    std::string line;
-
-    while (true) {
-        line = read_line("Ok\n", true);  // Check line length
-        if (line == "\x04" || (line.empty() && std::cin.eof())) {
-            break;
-        }
-        if (line.empty()) continue;  // Line was too long, error already printed
-
-        // Trim leading whitespace
-        size_t start = 0;
-        while (start < line.size() && std::isspace(line[start])) start++;
-        if (start >= line.size()) continue;
-
-        // Get first word (uppercase for commands)
-        std::string first_word;
-        size_t pos = start;
-        while (pos < line.size() && !std::isspace(line[pos])) {
-            first_word += std::toupper(line[pos]);
-            pos++;
-        }
-
-        // Skip whitespace after first word
-        while (pos < line.size() && std::isspace(line[pos])) pos++;
-        std::string rest = line.substr(pos);
-
-        // Check for commands
-        if (first_word == "SYSTEM" || first_word == "QUIT" || first_word == "EXIT") {
-            break;
-        } else if (first_word == "NEW") {
-            session.new_program();
-        } else if (first_word == "RUN") {
-            if (!rest.empty()) {
-                // RUN filename[,R] - load and run from disk
-                std::string filename = rest;
-                bool keep_open = false;
-                // Check for ,R option
-                size_t comma = filename.find(',');
-                if (comma != std::string::npos) {
-                    std::string opt = filename.substr(comma + 1);
-                    filename = filename.substr(0, comma);
-                    // Trim and check for R
-                    while (!opt.empty() && std::isspace(opt.front())) opt.erase(0, 1);
-                    if (!opt.empty() && (opt[0] == 'R' || opt[0] == 'r')) {
-                        keep_open = true;
-                    }
-                }
-                // Strip quotes
-                if (!filename.empty() && filename.front() == '"') {
-                    filename = filename.substr(1);
-                }
-                if (!filename.empty() && filename.back() == '"') {
-                    filename.pop_back();
-                }
-                // Load the file
-                if (session.load(filename)) {
-                    session.run();
-                }
-                (void)keep_open;  // TODO: keep files open with ,R option
-            } else {
-                session.run();
-            }
-        } else if (first_word == "LIST") {
-            int start_line = 0, end_line = 65535;
-            if (!rest.empty()) {
-                // Parse LIST range (e.g., LIST 100-200 or LIST 100)
-                size_t dash = rest.find('-');
-                if (dash != std::string::npos) {
-                    if (dash > 0) start_line = std::stoi(rest.substr(0, dash));
-                    if (dash + 1 < rest.size()) end_line = std::stoi(rest.substr(dash + 1));
-                } else {
-                    start_line = end_line = std::stoi(rest);
-                }
-            }
-            session.list(start_line, end_line);
-        } else if (first_word == "LOAD") {
-            // Remove quotes if present
-            std::string filename = rest;
-            if (!filename.empty() && filename.front() == '"') {
-                filename = filename.substr(1);
-            }
-            if (!filename.empty() && filename.back() == '"') {
-                filename.pop_back();
-            }
-            if (session.load(filename)) {
-                std::cout << "Ok\n";
-            }
-        } else if (first_word == "SAVE") {
-            std::string filename = rest;
-            if (!filename.empty() && filename.front() == '"') {
-                filename = filename.substr(1);
-            }
-            if (!filename.empty() && filename.back() == '"') {
-                filename.pop_back();
-            }
-            if (session.save(filename)) {
-                std::cout << "Ok\n";
-            }
-        } else if (first_word == "FILES") {
-            // FILES command - list files matching pattern
-            std::string pattern = rest;
-            if (!pattern.empty() && pattern.front() == '"') {
-                pattern = pattern.substr(1);
-            }
-            if (!pattern.empty() && pattern.back() == '"') {
-                pattern.pop_back();
-            }
-            if (pattern.empty()) {
-                pattern = "*.bas";  // Default pattern
-            }
-#if defined(__DJGPP__)
-            // DJGPP: use findfirst/findnext directly (no popen on DOS)
-            struct ffblk ff;
-            int done = findfirst(pattern.c_str(), &ff, FA_RDONLY | FA_ARCH);
-            while (done == 0) {
-                std::cout << ff.ff_name << "\n";
-                done = findnext(&ff);
-            }
-#else
-            // POSIX/Windows: shell out to ls or dir
-#  if defined(_WIN32) || defined(_WIN64)
-            std::string cmd = "dir /B " + pattern + " 2>NUL";
-#  else
-            std::string cmd = "ls -1 " + pattern + " 2>/dev/null";
-#  endif
-            FILE* pipe = popen(cmd.c_str(), "r");
-            if (pipe) {
-                char buffer[256];
-                while (fgets(buffer, sizeof(buffer), pipe)) {
-                    std::cout << buffer;
-                }
-                pclose(pipe);
-            }
-#endif
-        } else if (first_word == "AUTO") {
-            // AUTO command - automatic line numbering
-            int auto_start = 10;
-            int auto_step = 10;
-            if (!rest.empty()) {
-                size_t comma = rest.find(',');
-                if (comma != std::string::npos) {
-                    auto_start = std::stoi(rest.substr(0, comma));
-                    auto_step = std::stoi(rest.substr(comma + 1));
-                } else {
-                    auto_start = std::stoi(rest);
-                }
-            }
-            // Enter AUTO mode
-            int line_num = auto_start;
-            while (true) {
-                std::string prompt = std::to_string(line_num) + " ";
-                std::string auto_line = read_line(prompt.c_str());
-                if (auto_line.empty() || auto_line == "\x04") {
-                    break;  // Exit AUTO mode on empty line or Ctrl+D
-                }
-                // Store the line with its number
-                session.program_lines[line_num] = std::to_string(line_num) + " " + auto_line;
-                line_num += auto_step;
-            }
-        } else if (first_word == "CONT") {
-            // CONT command - continue after STOP or Ctrl+C
-            session.cont();
-        } else if (first_word == "EDIT") {
-            // EDIT command - edit a program line
-            if (rest.empty()) {
-                std::cerr << "?Syntax error\n";
-            } else {
-                int line_num = std::stoi(rest);
-                auto it = session.program_lines.find(line_num);
-                if (it == session.program_lines.end()) {
-                    std::cerr << "?Undefined line number\n";
-                } else {
-                    // Pre-fill readline with the existing line content
-                    std::string existing_line = it->second;
-
-                    // Read with pre-filled text - user can edit directly
-                    std::string new_line = read_line_prefilled("", existing_line);
-
-                    if (new_line == "\x04") {
-                        // Ctrl+D - cancel edit
-                    } else if (!new_line.empty()) {
-                        // Check if it starts with a line number
-                        size_t i = 0;
-                        while (i < new_line.size() && std::isspace(new_line[i])) i++;
-
-                        if (i < new_line.size() && std::isdigit(new_line[i])) {
-                            int new_num = 0;
-                            while (i < new_line.size() && std::isdigit(new_line[i])) {
-                                new_num = new_num * 10 + (new_line[i] - '0');
-                                i++;
-                            }
-
-                            // If line number changed, delete old and add new
-                            if (new_num != line_num) {
-                                session.program_lines.erase(line_num);
-                            }
-                            session.program_lines[new_num] = new_line;
-                        } else {
-                            // No line number - prepend the original
-                            session.program_lines[line_num] = std::to_string(line_num) + " " + new_line;
-                        }
-                    }
-                    // Empty line deletes the line (like typing just line number)
-                    else {
-                        session.program_lines.erase(line_num);
-                    }
-                }
-            }
-        } else if (first_word == "DELETE") {
-            // DELETE command - delete program lines
-            int start_line = 0, end_line = 65535;
-            if (!rest.empty()) {
-                size_t dash = rest.find('-');
-                if (dash != std::string::npos) {
-                    if (dash > 0) start_line = std::stoi(rest.substr(0, dash));
-                    if (dash + 1 < rest.size()) end_line = std::stoi(rest.substr(dash + 1));
-                    else end_line = 65535;  // DELETE 100- means from 100 to end
-                } else {
-                    start_line = end_line = std::stoi(rest);
-                }
-            }
-            session.delete_lines(start_line, end_line);
-        } else if (first_word == "KILL") {
-            // KILL command - delete file
-            std::string filename = rest;
-            if (!filename.empty() && filename.front() == '"') {
-                filename = filename.substr(1);
-            }
-            if (!filename.empty() && filename.back() == '"') {
-                filename.pop_back();
-            }
-            if (std::remove(filename.c_str()) != 0) {
-                std::cerr << "?File not found\n";
-            }
-        } else if (first_word == "NAME") {
-            // NAME command - rename file (NAME "old" AS "new")
-            size_t as_pos = rest.find(" AS ");
-            if (as_pos == std::string::npos) {
-                // Try lowercase
-                as_pos = rest.find(" as ");
-            }
-            if (as_pos == std::string::npos) {
-                std::cerr << "?Syntax error\n";
-            } else {
-                std::string old_name = rest.substr(0, as_pos);
-                std::string new_name = rest.substr(as_pos + 4);
-                // Strip quotes
-                auto strip_quotes = [](std::string& s) {
-                    while (!s.empty() && (s.front() == '"' || std::isspace(s.front()))) s.erase(0, 1);
-                    while (!s.empty() && (s.back() == '"' || std::isspace(s.back()))) s.pop_back();
-                };
-                strip_quotes(old_name);
-                strip_quotes(new_name);
-                // Check if target file already exists
-                std::ifstream test_file(new_name);
-                if (test_file.good()) {
-                    test_file.close();
-                    std::cerr << "?File already exists\n";
-                } else if (std::rename(old_name.c_str(), new_name.c_str()) != 0) {
-                    std::cerr << "?File not found\n";
-                }
-            }
-        } else if (first_word == "TRON") {
-            // TRON in immediate mode
-            if (session.runtime) {
-                session.runtime->trace_on = true;
-            }
-        } else if (first_word == "TROFF") {
-            // TROFF in immediate mode
-            if (session.runtime) {
-                session.runtime->trace_on = false;
-            }
-        } else if (first_word == "RENUM") {
-            // RENUM [[new][,[old][,inc]]] - renumber program lines
-            int new_start = 10, old_start = 0, increment = 10;
-            if (!rest.empty()) {
-                // Parse RENUM arguments: new,old,inc or new,,inc or ,old,inc etc.
-                std::vector<std::string> parts;
-                std::stringstream ss(rest);
-                std::string part;
-                while (std::getline(ss, part, ',')) {
-                    parts.push_back(part);
-                }
-                if (parts.size() >= 1 && !parts[0].empty()) {
-                    new_start = std::stoi(parts[0]);
-                }
-                if (parts.size() >= 2 && !parts[1].empty()) {
-                    old_start = std::stoi(parts[1]);
-                }
-                if (parts.size() >= 3 && !parts[2].empty()) {
-                    increment = std::stoi(parts[2]);
-                }
-            }
-            session.renum(new_start, old_start, increment);
-        } else if (first_word == "RESET") {
-            // RESET - close all open files
-            if (session.runtime) {
-                for (auto& [num, file] : session.runtime->files) {
-                    if (file.is_open()) {
-                        file.close();
-                    }
-                }
-                session.runtime->files.clear();
-                session.runtime->field_buffers.clear();
-            }
-        } else if (first_word == "MERGE") {
-            // MERGE filename - merge program from file
-            std::string filename = rest;
-            if (!filename.empty() && filename.front() == '"') {
-                filename = filename.substr(1);
-            }
-            if (!filename.empty() && filename.back() == '"') {
-                filename.pop_back();
-            }
-            std::ifstream file(filename);
-            if (!file) {
-                std::cerr << "?File not found: " << filename << "\n";
-            } else {
-                std::string merge_line;
-                while (std::getline(file, merge_line)) {
-                    // Extract line number
-                    size_t i = 0;
-                    while (i < merge_line.size() && std::isspace(merge_line[i])) i++;
-                    if (i >= merge_line.size() || !std::isdigit(merge_line[i])) continue;
-
-                    int line_num = 0;
-                    while (i < merge_line.size() && std::isdigit(merge_line[i])) {
-                        line_num = line_num * 10 + (merge_line[i] - '0');
-                        i++;
-                    }
-                    // Merge: add/replace line
-                    session.program_lines[line_num] = merge_line;
-                }
-                std::cout << "Ok\n";
-            }
-        } else if (first_word == "LLIST") {
-            // LLIST - list to printer (output to stdout with marker)
-            int start_line = 0, end_line = 65535;
-            if (!rest.empty()) {
-                size_t dash = rest.find('-');
-                if (dash != std::string::npos) {
-                    if (dash > 0) start_line = std::stoi(rest.substr(0, dash));
-                    if (dash + 1 < rest.size()) end_line = std::stoi(rest.substr(dash + 1));
-                } else {
-                    start_line = end_line = std::stoi(rest);
-                }
-            }
-            // Output to printer (simulated as stdout)
-            for (const auto& [num, text] : session.program_lines) {
-                if (num >= start_line && num <= end_line) {
-                    std::cout << text << "\n";
-                }
-            }
-        } else if (std::isdigit(line[start])) {
-            // Line starts with a number - add/replace program line
-            int line_num = 0;
-            size_t i = start;
-            while (i < line.size() && std::isdigit(line[i])) {
-                line_num = line_num * 10 + (line[i] - '0');
-                i++;
-            }
-
-            // Skip whitespace after line number
-            while (i < line.size() && std::isspace(line[i])) i++;
-
-            if (i >= line.size()) {
-                // Just a line number - delete the line
-                session.program_lines.erase(line_num);
-            } else {
-                // Store the full line
-                session.program_lines[line_num] = line;
-            }
-        } else {
-            // Immediate mode - try to execute
-            try {
-                // Wrap in a temporary program
-                std::string temp = "1 " + line + "\n2 END\n";
-                auto program = mbasic::parse(temp);
-                mbasic::Runtime runtime;
-                runtime.load(program);
-                runtime.direct_mode = true;  // Mark as direct/immediate mode
-                mbasic::Interpreter interp(runtime);
-                interp.run();
-            } catch (const mbasic::ParseError& e) {
-                std::cerr << "?" << e.what() << "\n";
-            } catch (const mbasic::LexerError& e) {
-                std::cerr << "?" << e.what() << "\n";
-            } catch (const mbasic::RuntimeError& e) {
-                std::cerr << "?" << e.what() << "\n";
-            }
+    while (!session.runtime.system_exit) {
+        auto line = read_line("Ok\n", true);
+        if (line == "\x04" || (line.empty() && std::cin.eof())) break;
+        try {
+            command(session, line);
+        } catch (const mbasic::MBasicError& error) {
+            std::cerr << "?" << error.what() << "\n";
+        } catch (const std::exception& error) {
+            std::cerr << "?" << error.what() << "\n";
         }
     }
 }
@@ -953,10 +418,11 @@ int main(int argc, char* argv[]) {
             std::cout << "If no file is specified, enters interactive REPL mode.\n";
             std::cout << "\nInteractive commands:\n";
             std::cout << "  NEW             Clear program\n";
-            std::cout << "  RUN             Run program\n";
+            std::cout << "  RUN [n]         Run from the start or line n\n";
             std::cout << "  LIST [n[-m]]    List program lines\n";
-            std::cout << "  LOAD \"file\"     Load program from file\n";
-            std::cout << "  SAVE \"file\"     Save program to file\n";
+            std::cout << "  LOAD \"file\"[,R] Load ASCII source and optionally run it\n";
+            std::cout << "  SAVE \"file\"[,A] Save an ASCII program\n";
+            std::cout << "  CONT            Continue after STOP\n";
             std::cout << "  SYSTEM          Exit interpreter\n";
             std::cout << "\nRepository: https://github.com/avwohl/mbasicc\n";
             std::cout << "Report bugs: https://github.com/avwohl/mbasicc/issues\n";
@@ -969,8 +435,17 @@ int main(int argc, char* argv[]) {
     }
 
     if (file_arg < argc) {
-        // Load file
         std::string filename = argv[file_arg];
+        if (mode == Mode::RUN) {
+            try {
+                BasicSession session;
+                mbasic::read_program(session.lines, filename, false, {}, true);
+                return session.run() ? 0 : 1;
+            } catch (const std::exception& error) {
+                std::cerr << "?" << error.what() << "\n";
+                return 1;
+            }
+        }
         std::ifstream file(filename);
         if (!file) {
             std::cerr << "Error: Could not open file: " << filename << "\n";
@@ -994,7 +469,7 @@ int main(int argc, char* argv[]) {
                     break;
                 }
                 case Mode::RUN: {
-                    run_program(source);
+                    return 1;
                     break;
                 }
             }
@@ -1004,7 +479,7 @@ int main(int argc, char* argv[]) {
         } catch (const mbasic::LexerError& e) {
             std::cerr << "?" << e.what() << "\n";
             return 1;
-        } catch (const mbasic::RuntimeError& e) {
+        } catch (const std::exception& e) {
             std::cerr << "?" << e.what() << "\n";
             return 1;
         }

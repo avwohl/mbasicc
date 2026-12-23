@@ -1,9 +1,12 @@
 #pragma once
 
+#include "error.hpp"
 #include <variant>
 #include <string>
+#include <string_view>
 #include <cstdint>
 #include <cmath>
+#include <limits>
 
 namespace mbasic {
 
@@ -40,94 +43,57 @@ inline bool is_string(const Value& v) {
     return v.index() == 3;
 }
 
-// Convert value to double (for numeric operations)
-inline double to_number(const Value& v) {
-    return std::visit([](auto&& arg) -> double {
-        using T = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<T, std::string>) {
-            // Type mismatch - should throw, but return 0 for now
-            return 0.0;
-        } else {
-            return static_cast<double>(arg);
-        }
-    }, v);
+inline double to_number(const Value& value) {
+    if (auto i = std::get_if<int16_t>(&value)) return *i;
+    if (auto s = std::get_if<float>(&value)) return *s;
+    if (auto d = std::get_if<double>(&value)) return *d;
+    fail(ErrorCode::TYPE_MISMATCH);
 }
 
-// Convert value to int16_t
+inline const std::string& string_value(const Value& v) {
+    if (!is_string(v)) fail(ErrorCode::TYPE_MISMATCH);
+    return std::get<std::string>(v);
+}
+
+inline int checked_number(const Value& v, int low, int high, int error = ErrorCode::ILLEGAL_FUNCTION_CALL) {
+    double n = std::round(to_number(v));
+    if (!(n >= low && n <= high)) fail(error);
+    return static_cast<int>(n);
+}
+
 inline int16_t to_integer(const Value& v) {
-    double d = to_number(v);
-    // MBASIC uses banker's rounding (round half to even)
-    if (d >= 32767.5) return 32767;
-    if (d <= -32768.5) return -32768;
-    // Use rint which respects the current rounding mode (default is round to nearest even).
-    // ::rint (C global) is used because some libstdc++ ports (e.g. DJGPP) don't put rint into std::.
-    return static_cast<int16_t>(::rint(d));
+    return static_cast<int16_t>(checked_number(v, -32768, 32767, ErrorCode::OVERFLOW_ERROR));
 }
 
-// Convert value to string representation
+inline int byte_value(const Value& v) {
+    return checked_number(v, 0, 255);
+}
+
+Value scan_number(std::string_view text, size_t& used, VarType target = VarType::SINGLE);
+Value input_number(std::string_view text, VarType target = VarType::SINGLE, bool prefix = false);
+std::string number_text(const Value& v);
+
 inline std::string to_string(const Value& v) {
-    return std::visit([](auto&& arg) -> std::string {
-        using T = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<T, std::string>) {
-            return arg;
-        } else if constexpr (std::is_same_v<T, int16_t>) {
-            std::string s = std::to_string(arg);
-            // MBASIC adds leading space for positive numbers, trailing space for all
-            if (arg >= 0) s = " " + s;
-            s += " ";
-            return s;
-        } else {
-            // Float/double formatting
-            std::string s;
-            double d = static_cast<double>(arg);
-            if (d == static_cast<int64_t>(d) && std::abs(d) < 1e10) {
-                // Integer value, display without decimal
-                s = std::to_string(static_cast<int64_t>(d));
-            } else {
-                // Use default formatting
-                s = std::to_string(d);
-                // Remove trailing zeros after decimal
-                if (s.find('.') != std::string::npos) {
-                    while (s.back() == '0') s.pop_back();
-                    if (s.back() == '.') s.pop_back();
-                }
-            }
-            // MBASIC adds leading space for positive numbers, trailing space for all
-            if (d >= 0) s = " " + s;
-            s += " ";
-            return s;
-        }
-    }, v);
+    if (is_string(v)) return string_value(v);
+    return (to_number(v) < 0 ? "" : " ") + number_text(v) + " ";
 }
 
-// Convert value to boolean (for conditionals)
-// 0 = false, non-zero = true, empty string = false
 inline bool to_bool(const Value& v) {
-    return std::visit([](auto&& arg) -> bool {
-        using T = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<T, std::string>) {
-            return !arg.empty();
-        } else {
-            return arg != 0;
-        }
-    }, v);
+    return to_number(v) != 0;
 }
 
-// Coerce a value to a specific type
 inline Value coerce_to(const Value& v, VarType target) {
-    switch (target) {
-        case VarType::INTEGER:
-            return to_integer(v);
-        case VarType::SINGLE:
-            return static_cast<float>(to_number(v));
-        case VarType::DOUBLE:
-            return to_number(v);
-        case VarType::STRING:
-            if (is_string(v)) return v;
-            // Type mismatch for numeric to string coercion
-            return std::string{};
+    if (target == VarType::STRING) {
+        if (!is_string(v)) fail(ErrorCode::TYPE_MISMATCH);
+        if (string_value(v).size() > 255) fail(ErrorCode::STRING_TOO_LONG);
+        return v;
     }
-    return v;
+    if (target == VarType::INTEGER) return to_integer(v);
+    double n = to_number(v);
+    if (!std::isfinite(n)) fail(ErrorCode::OVERFLOW_ERROR);
+    if (target == VarType::DOUBLE) return n;
+    if (std::abs(n) > std::numeric_limits<float>::max()) fail(ErrorCode::OVERFLOW_ERROR);
+    return static_cast<float>(n);
 }
 
 // Get type suffix character

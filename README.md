@@ -41,8 +41,7 @@ mbasicc --parse program.bas
 mbasicc --tokenize program.bas
 ```
 
-The REPL commands (NEW, RUN, LIST, LOAD, SAVE, RENUM and the rest) are listed in
-[docs/reference.md](docs/reference.md#interactive-commands).
+See [interactive commands](docs/reference.md#interactive-commands) for `NEW`, `RUN`, `LIST`, `LOAD`, `SAVE` and `RENUM`.
 
 ---
 
@@ -66,17 +65,20 @@ mbasicc hello.bas
 
 ## Implementation Status
 
-mbasicc covers the vast majority of MBASIC 5.21: flow control, all four data
-types, math and string functions, arrays, DEF FN, sequential and random file
-I/O, error trapping, PRINT USING, CHAIN/COMMON, and an interactive REPL.
-Hardware-specific features (PEEK/POKE, INP/OUT, USR/CALL, cassette I/O) are
-stubs. The full list is in [docs/reference.md](docs/reference.md).
+MBASICC supports all four BASIC data types, arrays, functions, flow control,
+file I/O and an interactive prompt. The file runner and the prompt match the
+original interpreter on all 19 runnable examples in the 5.21 specification.
+
+MBASICC uses IEEE arithmetic and host file paths. It saves ASCII programs.
+It rejects tokenized and protected files and the `,P` option.
+See the [compatibility review](docs/mbasic-521-review.md) for the test results
+and remaining differences. The [feature reference](docs/reference.md) lists the commands.
 
 ## Documentation
 
 - [docs/installation.md](docs/installation.md) - packages, source builds, no-editline build, FreeDOS/DJGPP
-- [docs/reference.md](docs/reference.md) - implementation status, interactive commands, and every MBASIC 5.21 command, statement, function, operator and error code
-- [docs/development.md](docs/development.md) - project structure, building `libmbasic.a`, running tests
+- [docs/reference.md](docs/reference.md) - implementation status, commands, statements, functions, operators and error codes
+- [docs/development.md](docs/development.md) - project structure, `libmbasic.a` and tests
 - [ARCHITECTURE.md](ARCHITECTURE.md) - interpreter design
 - [CHANGELOG.md](CHANGELOG.md) - release history
 - `man mbasicc` - the man page (`man/mbasicc.1`)
@@ -91,7 +93,7 @@ stubs. The full list is in [docs/reference.md](docs/reference.md).
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
+This project uses the GNU General Public License v3.0. See [LICENSE](LICENSE) for details.
 
 ## References
 
@@ -106,7 +108,7 @@ This project is licensed under the GNU General Public License v3.0 - see the [LI
 - [ioscpm](https://github.com/avwohl/ioscpm) - Z80/CP/M emulator for iOS and macOS. It emulates the RomWBW HBIOS interface and runs CP/M 2.2 and CP/M 3.
 - [learn-ada-z80](https://github.com/avwohl/learn-ada-z80) - Collection of more than 90 Ada example programs for uada80, the Ada compiler for the Z80 processor and CP/M.
 - [mbasic](https://github.com/avwohl/mbasic) - Python interpreter for MBASIC 5.21, the Microsoft BASIC-80 for CP/M. Two compiler backends compile the programs to CP/M .COM files or to JavaScript.
-- [mbasic2025](https://github.com/avwohl/mbasic2025) - Reconstruction of the lost source code of MBASIC 5.21, the Microsoft BASIC-80 for CP/M. The MACRO-80 source code assembles to a binary that matches mbasic.com byte for byte.
+- [mbasic2025](https://github.com/avwohl/mbasic2025) - Reconstruction of MBASIC 5.21 for CP/M. MACRO-80 assembles this source into a binary that matches `mbasic.com` byte for byte.
 - [mbasicc_web](https://github.com/avwohl/mbasicc_web) - Web browser interpreter for MBASIC 5.21, the Microsoft BASIC-80 for CP/M. Emscripten compiles the mbasicc interpreter to WebAssembly.
 - [mpm2](https://github.com/avwohl/mpm2) - Z80 emulator for MP/M II, the multi-user CP/M operating system. Users connect over SSH, and SFTP clients transfer files.
 - [romwbw_emu](https://github.com/avwohl/romwbw_emu) - Hardware-level Z80/CP/M emulator for Linux and macOS. It emulates the RomWBW HBIOS interface and switches banks in 512 KB of ROM and 512 KB of RAM.

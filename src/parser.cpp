@@ -5,11 +5,13 @@
 
 namespace mbasic {
 
-Parser::Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
-    // Initialize default types (all SINGLE)
-    for (char c = 'a'; c <= 'z'; ++c) {
-        def_type_map_[c] = VarType::SINGLE;
-    }
+Parser::Parser(std::vector<Token> tokens, bool defer_errors)
+    : tokens_(std::move(tokens)), defer_errors_(defer_errors) {}
+
+bool Parser::match_word(const std::string& word) {
+    if (!check(TokenType::IDENTIFIER) || current().value != word) return false;
+    advance();
+    return true;
 }
 
 // Token access helpers
@@ -32,6 +34,8 @@ const Token& Parser::peek(int offset) const {
 
 Token Parser::advance() {
     if (pos_ < tokens_.size()) {
+        if (current().invalid_name)
+            throw ParseError("Invalid variable name", current().line, current().column);
         return tokens_[pos_++];
     }
     return Token(TokenType::END_OF_FILE, "", 0, 0);
@@ -75,94 +79,13 @@ Token Parser::expect(TokenType type, const std::string& msg) {
 }
 
 void Parser::skip_to_eol() {
-    while (!at_end() && !check(TokenType::NEWLINE) && !check(TokenType::COLON)) {
-        advance();
-    }
-}
-
-// First pass: collect DEF type statements
-void Parser::collect_def_types() {
-    size_t saved_pos = pos_;
-    pos_ = 0;
-
-    while (!at_end()) {
-        // Skip to line numbers
-        if (check(TokenType::LINE_NUMBER)) {
-            advance();
-        }
-
-        // Look for DEFINT, DEFSNG, DEFDBL, DEFSTR
-        if (check_any({TokenType::DEFINT, TokenType::DEFSNG, TokenType::DEFDBL, TokenType::DEFSTR})) {
-            VarType type;
-            switch (current().type) {
-                case TokenType::DEFINT: type = VarType::INTEGER; break;
-                case TokenType::DEFSNG: type = VarType::SINGLE; break;
-                case TokenType::DEFDBL: type = VarType::DOUBLE; break;
-                case TokenType::DEFSTR: type = VarType::STRING; break;
-                default: type = VarType::SINGLE;
-            }
-            advance();
-
-            // Parse letter ranges: A-Z, X, Y-Z, etc.
-            do {
-                if (check(TokenType::IDENTIFIER)) {
-                    std::string id = current().value;
-                    char start_letter = std::tolower(id[0]);
-                    advance();
-
-                    if (match(TokenType::MINUS)) {
-                        // Range: A-Z
-                        if (check(TokenType::IDENTIFIER)) {
-                            char end_letter = std::tolower(current().value[0]);
-                            advance();
-                            for (char c = start_letter; c <= end_letter; ++c) {
-                                def_type_map_[c] = type;
-                            }
-                        }
-                    } else {
-                        // Single letter
-                        def_type_map_[start_letter] = type;
-                    }
-                } else {
-                    break;
-                }
-            } while (match(TokenType::COMMA));
-        }
-
-        // Skip to next line
-        while (!at_end() && !check(TokenType::NEWLINE)) {
-            advance();
-        }
-        if (check(TokenType::NEWLINE)) {
-            advance();
-        }
-    }
-
-    pos_ = saved_pos;
+    while (!at_end() && !check_any({TokenType::NEWLINE, TokenType::COLON, TokenType::ELSE}))
+        ++pos_;
 }
 
 VarType Parser::resolve_type(const std::string& name) {
-    // Check for explicit type suffix
-    if (!name.empty()) {
-        char last = name.back();
-        switch (last) {
-            case '%': return VarType::INTEGER;
-            case '!': return VarType::SINGLE;
-            case '#': return VarType::DOUBLE;
-            case '$': return VarType::STRING;
-        }
-    }
-
-    // Use DEF type based on first letter
-    if (!name.empty() && std::isalpha(name[0])) {
-        char first = std::tolower(name[0]);
-        auto it = def_type_map_.find(first);
-        if (it != def_type_map_.end()) {
-            return it->second;
-        }
-    }
-
-    return VarType::SINGLE;  // Default
+    // DEF declarations take effect during execution.
+    return name.empty() ? VarType::SINGLE : type_from_suffix(name.back());
 }
 
 VarType Parser::type_from_name(const std::string& name) {
@@ -170,26 +93,13 @@ VarType Parser::type_from_name(const std::string& name) {
 }
 
 Program Parser::parse() {
-    // First pass: collect DEF type statements
-    collect_def_types();
-
     Program program;
-    program.def_type_map = def_type_map_;
-
     while (!at_end()) {
         // Skip empty lines
         while (match(TokenType::NEWLINE)) {}
         if (at_end()) break;
 
-        try {
-            Line line = parse_line();
-            program.lines.push_back(std::move(line));
-        } catch (const ParseError& e) {
-            // Error recovery: skip to next line
-            skip_to_eol();
-            while (match(TokenType::NEWLINE)) {}
-            throw;  // Re-throw for now
-        }
+        program.lines.push_back(parse_line());
     }
 
     return program;
@@ -203,7 +113,7 @@ Line Parser::parse_line() {
         throw ParseError("Expected line number", current().line, current().column);
     }
 
-    line.line_number = std::stoi(current().value);
+    line.line_number = line_number(current().value);
     advance();
 
     // Parse statements separated by colons
@@ -253,7 +163,7 @@ bool Parser::is_expression_start() const {
            t == TokenType::STR || t == TokenType::STRING_FUNC || t == TokenType::VAL ||
            t == TokenType::INSTR || t == TokenType::INKEY || t == TokenType::INPUT_FUNC ||
            t == TokenType::EOF_FUNC || t == TokenType::LOC || t == TokenType::LOF ||
-           t == TokenType::PEEK || t == TokenType::POS || t == TokenType::TAB ||
+           t == TokenType::PEEK || t == TokenType::INP || t == TokenType::POS || t == TokenType::TAB ||
            t == TokenType::SPC || t == TokenType::FRE || t == TokenType::USR ||
            t == TokenType::VARPTR || t == TokenType::CVI || t == TokenType::CVS ||
            t == TokenType::CVD || t == TokenType::MKI || t == TokenType::MKS ||
@@ -265,6 +175,41 @@ bool Parser::is_expression_start() const {
 }
 
 Stmt Parser::parse_statement() {
+    auto start = pos_;
+    try {
+        auto stmt = parse_statement_body();
+        if (!at_end() && !check_any({TokenType::NEWLINE, TokenType::ELSE, TokenType::COLON,
+                                     TokenType::APOSTROPHE}))
+            throw ParseError("Expected end of statement", current().line, current().column);
+        return stmt;
+    } catch (const MBasicError& error) {
+        if (!defer_errors_) throw;
+        // A skipped statement must not prevent an earlier ON ERROR or END.
+        auto runtime = dynamic_cast<const RuntimeError*>(&error);
+        int code = runtime ? runtime->error_code : ErrorCode::SYNTAX_ERROR;
+        auto stmt = std::make_unique<ErrorStmt>();
+        auto& first = tokens_[start];
+        stmt->error_code = make_expr<NumberExpr>(double(code), first.line, first.column);
+        skip_to_eol();
+        return Stmt{std::move(stmt)};
+    }
+}
+
+Range Parser::parse_deletion() {
+    int first = 0;
+    if (!check(TokenType::MINUS)) {
+        if (!check(TokenType::NUMBER)) fail(ErrorCode::ILLEGAL_FUNCTION_CALL);
+        first = line_number(advance().value);
+    }
+    int last = first;
+    if (match(TokenType::MINUS)) {
+        if (!check(TokenType::NUMBER)) fail(ErrorCode::ILLEGAL_FUNCTION_CALL);
+        last = line_number(advance().value);
+    }
+    return {first,last};
+}
+
+Stmt Parser::parse_statement_body() {
     int start_line = current().line;
     int start_col = current().column;
 
@@ -278,7 +223,7 @@ Stmt Parser::parse_statement() {
 
     switch (t) {
         case TokenType::PRINT: advance(); return parse_print();
-        case TokenType::LPRINT: advance(); return parse_lprint();
+        case TokenType::LPRINT: advance(); return parse_print();
         case TokenType::INPUT: advance(); return parse_input();
         case TokenType::LINE_INPUT: advance(); return parse_line_input();
         case TokenType::LET: advance(); return parse_let();
@@ -301,7 +246,7 @@ Stmt Parser::parse_statement() {
         case TokenType::DEFDBL: advance(); return parse_deftype(VarType::DOUBLE);
         case TokenType::DEFSTR: advance(); return parse_deftype(VarType::STRING);
         case TokenType::END: advance(); return parse_end();
-        case TokenType::SYSTEM: advance(); return parse_end();  // SYSTEM = END
+        case TokenType::SYSTEM: advance(); return parse_end();
         case TokenType::STOP: advance(); return parse_stop();
         case TokenType::CLS: advance(); return parse_cls();
         case TokenType::REM:
@@ -315,6 +260,12 @@ Stmt Parser::parse_statement() {
         case TokenType::RANDOMIZE: advance(); return parse_randomize();
         case TokenType::TRON: advance(); return parse_tron();
         case TokenType::TROFF: advance(); return parse_troff();
+        case TokenType::NULL_STMT: {
+            advance();
+            auto stmt = std::make_unique<NullStmt>();
+            stmt->count = parse_expression();
+            return Stmt{std::move(stmt)};
+        }
         case TokenType::WIDTH: advance(); return parse_width();
         case TokenType::POKE: advance(); return parse_poke();
         case TokenType::ERROR: advance(); return parse_error();
@@ -336,6 +287,13 @@ Stmt Parser::parse_statement() {
         case TokenType::KILL: advance(); return parse_kill();
         case TokenType::NAME: advance(); return parse_name();
         case TokenType::MERGE: advance(); return parse_merge();
+        case TokenType::DELETE: {
+            advance();
+            auto stmt = std::make_unique<DeleteStmt>();
+            stmt->range = parse_deletion();
+            return Stmt{std::move(stmt)};
+        }
+        case TokenType::LOAD:
         case TokenType::RUN: advance(); return parse_run();
 
         case TokenType::MID:
@@ -438,111 +396,49 @@ Stmt Parser::parse_print() {
         expect(TokenType::COMMA, "Expected ',' after file number");
     }
 
-    // Check for USING
-    if (match(TokenType::USING)) {
-        auto using_stmt = std::make_unique<PrintUsingStmt>();
-        using_stmt->line = stmt->line;
-        using_stmt->column = stmt->column;
-        using_stmt->file_number = std::move(stmt->file_number);
-        using_stmt->format_string = parse_expression();
-        expect(TokenType::SEMICOLON, "Expected ';' after format string");
-
-        while (is_expression_start()) {
-            using_stmt->expressions.push_back(parse_expression());
-            if (!match_any({TokenType::SEMICOLON, TokenType::COMMA})) break;
-        }
-
-        return Stmt{std::move(using_stmt)};
-    }
-
-    // Parse print list
-    // Handle leading separator (PRINT , "text" to tab to next zone)
-    while (check(TokenType::COMMA) || check(TokenType::SEMICOLON)) {
-        // Empty expression (just a separator)
-        stmt->expressions.push_back(make_expr<StringExpr>("", current().line, current().column));
-        if (match(TokenType::COMMA)) {
-            stmt->separators.push_back(',');
-        } else if (match(TokenType::SEMICOLON)) {
-            stmt->separators.push_back(';');
-        }
-    }
-
-    while (is_expression_start() || check(TokenType::TAB) || check(TokenType::SPC)) {
-        stmt->expressions.push_back(parse_expression());
-
-        if (match(TokenType::SEMICOLON)) {
-            stmt->separators.push_back(';');
-            // Handle multiple consecutive semicolons
-            while (check(TokenType::SEMICOLON)) {
-                stmt->expressions.push_back(make_expr<StringExpr>("", current().line, current().column));
-                advance();
-                stmt->separators.push_back(';');
-            }
-        } else if (match(TokenType::COMMA)) {
-            stmt->separators.push_back(',');
-            // Handle multiple consecutive commas (e.g., PRINT "A",,"B")
-            while (check(TokenType::COMMA)) {
-                stmt->expressions.push_back(make_expr<StringExpr>("", current().line, current().column));
-                advance();
-                stmt->separators.push_back(',');
-            }
-        } else if (is_expression_start() || check(TokenType::TAB) || check(TokenType::SPC)) {
-            // No separator, but another expression follows - treat as implicit space
-            stmt->separators.push_back(' ');
+    while (is_expression_start() || check_any({TokenType::COMMA, TokenType::SEMICOLON})) {
+        bool spacing = check_any({TokenType::TAB, TokenType::SPC});
+        if (spacing) {
+            Token function = advance();
+            expect(TokenType::LPAREN, "Expected '('");
+            std::vector<Expr> args;
+            args.push_back(parse_expression());
+            expect(TokenType::RPAREN, "Expected ')'");
+            stmt->expressions.push_back(make_expr<FunctionCallExpr>(
+                function.value, std::move(args), function.line, function.column));
+        } else if (is_expression_start()) {
+            stmt->expressions.push_back(parse_expression());
         } else {
-            break;
+            stmt->expressions.push_back(make_expr<StringExpr>("", current().line, current().column));
         }
+        char sep = spacing ? ';' : '\0';
+        if (match(TokenType::COMMA)) sep = ',';
+        else if (match(TokenType::SEMICOLON)) sep = ';';
+        stmt->separators.push_back(sep);
     }
-
-    // Add final separator (newline if none)
-    if (stmt->separators.size() < stmt->expressions.size()) {
-        stmt->separators.push_back('\0');  // Indicates newline
+    if (defer_errors_ && check(TokenType::HASH) && !stmt->expressions.empty()) {
+        stmt->invalid_separator = true;
+        skip_to_eol();
     }
+    if (!match(TokenType::USING)) return Stmt{std::move(stmt)};
 
-    return Stmt{std::move(stmt)};
-}
-
-Stmt Parser::parse_lprint() {
-    int line = current().line;
-    int col = current().column;
-
-    // Check for USING
-    if (match(TokenType::USING)) {
-        auto using_stmt = std::make_unique<LprintUsingStmt>();
-        using_stmt->line = line;
-        using_stmt->column = col;
-        using_stmt->format_string = parse_expression();
-        expect(TokenType::SEMICOLON, "Expected ';' after format string");
-
-        while (is_expression_start()) {
-            using_stmt->expressions.push_back(parse_expression());
-            if (!match_any({TokenType::SEMICOLON, TokenType::COMMA})) break;
-        }
-
-        return Stmt{std::move(using_stmt)};
-    }
-
-    auto stmt = std::make_unique<LprintStmt>();
-    stmt->line = line;
-    stmt->column = col;
-
+    auto format = std::make_unique<PrintUsingStmt>();
+    format->line = stmt->line;
+    format->column = stmt->column;
+    format->file_number = std::move(stmt->file_number);
+    format->prefix = std::move(*stmt);
+    format->format_string = parse_expression();
+    expect(TokenType::SEMICOLON, "Expected ';' after format string");
     while (is_expression_start()) {
-        stmt->expressions.push_back(parse_expression());
-
-        if (match(TokenType::SEMICOLON)) {
-            stmt->separators.push_back(';');
-        } else if (match(TokenType::COMMA)) {
-            stmt->separators.push_back(',');
-        } else {
-            break;
-        }
+        format->expressions.push_back(parse_expression());
+        format->suppress_newline = match_any({TokenType::SEMICOLON, TokenType::COMMA});
+        if (!format->suppress_newline) break;
     }
-
-    if (stmt->separators.size() < stmt->expressions.size()) {
-        stmt->separators.push_back('\0');
+    if (defer_errors_ && (check_any({TokenType::COMMA, TokenType::SEMICOLON}) || is_expression_start())) {
+        format->invalid_separator = true;
+        skip_to_eol();
     }
-
-    return Stmt{std::move(stmt)};
+    return Stmt{std::move(format)};
 }
 
 Stmt Parser::parse_input() {
@@ -550,11 +446,7 @@ Stmt Parser::parse_input() {
     stmt->line = current().line;
     stmt->column = current().column;
 
-    // Check for INPUT; (suppress question mark)
-    if (match(TokenType::SEMICOLON)) {
-        stmt->suppress_question = true;
-    }
-
+    stmt->same_line = match(TokenType::SEMICOLON);
     // Check for file number: INPUT #n, ...
     if (match(TokenType::HASH)) {
         stmt->file_number = parse_expression();
@@ -564,9 +456,8 @@ Stmt Parser::parse_input() {
     // Check for prompt string
     if (check(TokenType::STRING)) {
         stmt->prompt = parse_expression();
-        if (match(TokenType::SEMICOLON) || match(TokenType::COMMA)) {
-            // Continue to variables
-        }
+        stmt->suppress_question = match(TokenType::COMMA);
+        if (!stmt->suppress_question) expect(TokenType::SEMICOLON, "Expected prompt separator");
     }
 
     // Parse variable list (can include array elements like A$(1))
@@ -588,7 +479,7 @@ Stmt Parser::parse_line_input() {
     stmt->line = current().line;
     stmt->column = current().column;
 
-    // Check for file number
+    stmt->same_line = match(TokenType::SEMICOLON);
     if (match(TokenType::HASH)) {
         stmt->file_number = parse_expression();
         expect(TokenType::COMMA, "Expected ',' after file number");
@@ -626,63 +517,26 @@ Stmt Parser::parse_if() {
 
     stmt->condition = parse_expression();
 
-    // THEN is optional but expected
+    match(TokenType::COMMA);
     if (!match(TokenType::THEN)) {
-        if (!match(TokenType::GOTO)) {
-            throw ParseError("Expected THEN or GOTO after IF condition", current().line, current().column);
-        }
-        // IF ... GOTO line_number [ELSE ...]
-        if (check(TokenType::NUMBER)) {
-            stmt->then_line = std::stoi(current().value);
-            advance();
-        } else {
-            throw ParseError("Expected line number after GOTO", current().line, current().column);
-        }
-        // Check for ELSE after IF...GOTO line_number
-        if (match(TokenType::ELSE)) {
-            if (check(TokenType::NUMBER)) {
-                stmt->else_line = std::stoi(current().value);
-                advance();
-            } else {
-                while (!at_end() && !check(TokenType::NEWLINE)) {
-                    stmt->else_stmts.push_back(parse_statement());
-                    if (!match(TokenType::COLON)) break;
-                }
-            }
-        }
-        return Stmt{std::move(stmt)};
+        expect(TokenType::GOTO, "Expected THEN or GOTO");
+        if (!check(TokenType::NUMBER)) fail(ErrorCode::SYNTAX_ERROR);
     }
 
-    // Check for THEN line_number
-    if (check(TokenType::NUMBER)) {
-        stmt->then_line = std::stoi(current().value);
-        advance();
-        // Skip optional colon before ELSE (e.g., THEN 100 :ELSE 200)
-        // But only if ELSE follows - otherwise let line parser handle the colon
-        if (check(TokenType::COLON) && peek(1).type == TokenType::ELSE) {
-            advance();  // consume the colon
+    // A line number is a jump inside the arm. The rest of the line belongs to the IF.
+    auto arm = [&](std::vector<Stmt>& body) {
+        if (check(TokenType::NUMBER)) {
+            body.push_back(parse_goto());
+            if (!match(TokenType::COLON)) return;
         }
-    } else {
-        // Parse THEN statements
-        while (!at_end() && !check(TokenType::ELSE) && !check(TokenType::NEWLINE)) {
-            stmt->then_stmts.push_back(parse_statement());
+        while (!at_end() && !check_any({TokenType::ELSE, TokenType::NEWLINE})) {
+            if (match(TokenType::COLON)) continue;
+            body.push_back(parse_statement());
             if (!match(TokenType::COLON)) break;
         }
-    }
-
-    // Check for ELSE
-    if (match(TokenType::ELSE)) {
-        if (check(TokenType::NUMBER)) {
-            stmt->else_line = std::stoi(current().value);
-            advance();
-        } else {
-            while (!at_end() && !check(TokenType::NEWLINE)) {
-                stmt->else_stmts.push_back(parse_statement());
-                if (!match(TokenType::COLON)) break;
-            }
-        }
-    }
-
+    };
+    arm(stmt->then_stmts);
+    if (match(TokenType::ELSE)) arm(stmt->else_stmts);
     return Stmt{std::move(stmt)};
 }
 
@@ -746,7 +600,7 @@ Stmt Parser::parse_goto() {
     if (!check(TokenType::NUMBER)) {
         throw ParseError("Expected line number after GOTO", current().line, current().column);
     }
-    stmt->target_line = std::stoi(current().value);
+    stmt->target_line = line_number(current().value);
     advance();
 
     return Stmt{std::move(stmt)};
@@ -760,23 +614,14 @@ Stmt Parser::parse_gosub() {
     if (!check(TokenType::NUMBER)) {
         throw ParseError("Expected line number after GOSUB", current().line, current().column);
     }
-    stmt->target_line = std::stoi(current().value);
+    stmt->target_line = line_number(current().value);
     advance();
 
     return Stmt{std::move(stmt)};
 }
 
 Stmt Parser::parse_return() {
-    auto stmt = std::make_unique<ReturnStmt>();
-    stmt->line = current().line;
-    stmt->column = current().column;
-
-    if (check(TokenType::NUMBER)) {
-        stmt->target_line = std::stoi(current().value);
-        advance();
-    }
-
-    return Stmt{std::move(stmt)};
+    return Stmt{std::make_unique<ReturnStmt>()};
 }
 
 Stmt Parser::parse_on() {
@@ -798,7 +643,7 @@ Stmt Parser::parse_on() {
         }
 
         if (check(TokenType::NUMBER)) {
-            int target = std::stoi(current().value);
+            int target = line_number(current().value);
             advance();
             if (target == 0) {
                 stmt->target_line = std::nullopt;  // Disable error handling
@@ -829,7 +674,7 @@ Stmt Parser::parse_on() {
         if (!check(TokenType::NUMBER)) {
             throw ParseError("Expected line number", current().line, current().column);
         }
-        targets.push_back(std::stoi(current().value));
+        targets.push_back(line_number(current().value));
         advance();
     } while (match(TokenType::COMMA));
 
@@ -852,39 +697,25 @@ Stmt Parser::parse_on() {
 
 Stmt Parser::parse_data() {
     auto stmt = std::make_unique<DataStmt>();
-    stmt->line = current().line;
-    stmt->column = current().column;
-
-    do {
-        if (check(TokenType::STRING)) {
-            stmt->values.push_back(current().value);
-            advance();
-        } else if (check(TokenType::NUMBER)) {
-            stmt->values.push_back(std::stod(current().value));
-            advance();
-        } else if (check(TokenType::MINUS)) {
-            advance();
-            if (check(TokenType::NUMBER)) {
-                stmt->values.push_back(-std::stod(current().value));
-                advance();
-            } else {
-                throw ParseError("Expected number after minus in DATA", current().line, current().column);
-            }
-        } else if (check(TokenType::IDENTIFIER)) {
-            // Unquoted string
-            stmt->values.push_back(current().original_case);
-            advance();
-        } else if (!check(TokenType::COMMA) && !check(TokenType::NEWLINE) &&
-                   !check(TokenType::COLON) && !check(TokenType::END_OF_FILE)) {
-            // Keywords used as unquoted strings in DATA (e.g., DATA PRINT,CLOSE)
-            // Convert the keyword token to its string representation
-            stmt->values.push_back(token_type_name(current().type));
-            advance();
-        } else {
-            break;
+    const auto& token = tokens_[pos_-1];
+    stmt->line = token.line;
+    stmt->column = token.column;
+    const auto& text = token.value;
+    bool quoted = false;
+    size_t begin = 0;
+    for (size_t i = 0; i <= text.size(); ++i) {
+        if (i < text.size() && text[i] == '"') quoted = !quoted;
+        if (i < text.size() && (quoted || text[i] != ',')) continue;
+        auto field = text.substr(begin, i-begin);
+        field.erase(0, field.find_first_not_of(" \t"));
+        field.erase(field.find_last_not_of(" \t")+1);
+        if (!field.empty() && field.front() == '"') {
+            field.erase(0,1);
+            if (!field.empty() && field.back() == '"') field.pop_back();
         }
-    } while (match(TokenType::COMMA));
-
+        stmt->values.emplace_back(std::move(field));
+        begin = i+1;
+    }
     return Stmt{std::move(stmt)};
 }
 
@@ -906,7 +737,7 @@ Stmt Parser::parse_restore() {
     stmt->column = current().column;
 
     if (check(TokenType::NUMBER)) {
-        stmt->target_line = std::stoi(current().value);
+        stmt->target_line = line_number(current().value);
         advance();
     }
 
@@ -1015,6 +846,7 @@ Stmt Parser::parse_deftype(VarType type) {
 
 Stmt Parser::parse_end() {
     auto stmt = std::make_unique<EndStmt>();
+    stmt->system = tokens_[pos_-1].type == TokenType::SYSTEM;
     stmt->line = current().line;
     stmt->column = current().column;
     return Stmt{std::move(stmt)};
@@ -1096,13 +928,13 @@ Stmt Parser::parse_option() {
     stmt->line = current().line;
     stmt->column = current().column;
 
-    expect(TokenType::BASE, "Expected BASE after OPTION");
+    if (!match_word("base")) fail(ErrorCode::SYNTAX_ERROR);
 
     if (!check(TokenType::NUMBER)) {
         throw ParseError("Expected 0 or 1 after OPTION BASE", current().line, current().column);
     }
 
-    int base = std::stoi(current().value);
+    int base = line_number(current().value);
     if (base != 0 && base != 1) {
         throw ParseError("OPTION BASE must be 0 or 1", current().line, current().column);
     }
@@ -1183,7 +1015,7 @@ Stmt Parser::parse_resume() {
         stmt->resume_type = ResumeStmt::Type::NEXT;
     } else if (check(TokenType::NUMBER)) {
         stmt->resume_type = ResumeStmt::Type::LINE;
-        stmt->target_line = std::stoi(current().value);
+        stmt->target_line = line_number(current().value);
         advance();
     } else {
         stmt->resume_type = ResumeStmt::Type::IMPLICIT;
@@ -1204,25 +1036,7 @@ Stmt Parser::parse_open() {
 
     if (match(TokenType::COMMA)) {
         // Classic syntax: OPEN "mode", #n, "filename"
-        // first_expr is the mode string
-        auto* str_expr = std::get_if<std::unique_ptr<StringExpr>>(&first_expr);
-        if (!str_expr) {
-            throw ParseError("Expected string for file mode", current().line, current().column);
-        }
-        std::string mode_str = (*str_expr)->value;
-
-        if (mode_str == "I" || mode_str == "i") {
-            stmt->mode = FileMode::INPUT;
-        } else if (mode_str == "O" || mode_str == "o") {
-            stmt->mode = FileMode::OUTPUT;
-        } else if (mode_str == "A" || mode_str == "a") {
-            stmt->mode = FileMode::APPEND;
-        } else if (mode_str == "R" || mode_str == "r") {
-            stmt->mode = FileMode::RANDOM;
-        } else {
-            throw ParseError("Invalid file mode: " + mode_str, current().line, current().column);
-        }
-
+        stmt->mode_expr = std::move(first_expr);
         match(TokenType::HASH);  // Optional #
         stmt->file_number = parse_expression();
         expect(TokenType::COMMA, "Expected ',' before filename");
@@ -1239,9 +1053,9 @@ Stmt Parser::parse_open() {
         expect(TokenType::FOR, "Expected FOR in OPEN");
         if (match(TokenType::INPUT)) {
             stmt->mode = FileMode::INPUT;
-        } else if (match(TokenType::OUTPUT)) {
+        } else if (match_word("output")) {
             stmt->mode = FileMode::OUTPUT;
-        } else if (match(TokenType::APPEND)) {
+        } else if (match_word("append")) {
             stmt->mode = FileMode::APPEND;
         } else if (check(TokenType::IDENTIFIER) && (current().value == "random" || current().value == "RANDOM")) {
             advance();
@@ -1250,7 +1064,7 @@ Stmt Parser::parse_open() {
             throw ParseError("Expected INPUT, OUTPUT, APPEND, or RANDOM", current().line, current().column);
         }
 
-        expect(TokenType::AS, "Expected AS in OPEN");
+        if (!match_word("as")) fail(ErrorCode::SYNTAX_ERROR);
         match(TokenType::HASH);  // Optional #
         stmt->file_number = parse_expression();
 
@@ -1304,7 +1118,7 @@ Stmt Parser::parse_field() {
     do {
         FieldStmt::FieldVar fv;
         fv.width = parse_expression();
-        expect(TokenType::AS, "Expected AS in FIELD");
+        if (!match_word("as")) fail(ErrorCode::SYNTAX_ERROR);
         auto [var, is_array] = parse_variable();
         fv.variable = std::move(var);
         stmt->fields.push_back(std::move(fv));
@@ -1380,7 +1194,9 @@ Stmt Parser::parse_write() {
     }
 
     if (is_expression_start()) {
-        stmt->expressions = parse_expression_list();
+        do {
+            stmt->expressions.push_back(parse_expression());
+        } while (match_any({TokenType::COMMA, TokenType::SEMICOLON}));
     }
 
     return Stmt{std::move(stmt)};
@@ -1403,10 +1219,11 @@ Stmt Parser::parse_chain() {
         }
 
         if (match(TokenType::COMMA)) {
-            if (match(TokenType::ALL)) {
-                stmt->all = true;
-            } else if (match(TokenType::DELETE)) {
-                stmt->delete_lines = true;
+            stmt->all = match_word("all");
+            if (match(TokenType::COMMA) || check(TokenType::DELETE)) {
+                if (!stmt->merge) fail(ErrorCode::SYNTAX_ERROR);
+                expect(TokenType::DELETE, "Expected DELETE");
+                stmt->deletion = parse_deletion();
             }
         }
     }
@@ -1423,8 +1240,11 @@ Stmt Parser::parse_common() {
         if (!check(TokenType::IDENTIFIER)) {
             throw ParseError("Expected variable name", current().line, current().column);
         }
-        stmt->variables.push_back(current().value);
-        advance();
+        stmt->variables.push_back(advance().value);
+        if (match(TokenType::LPAREN)) {
+            expect(TokenType::RPAREN, "Expected ')'");
+            stmt->variables.back() += "()";
+        }
     } while (match(TokenType::COMMA));
 
     return Stmt{std::move(stmt)};
@@ -1491,7 +1311,7 @@ Stmt Parser::parse_name() {
     stmt->column = current().column;
 
     stmt->old_name = parse_expression();
-    expect(TokenType::AS, "Expected AS in NAME statement");
+    if (!match_word("as")) fail(ErrorCode::SYNTAX_ERROR);
     stmt->new_name = parse_expression();
 
     return Stmt{std::move(stmt)};
@@ -1512,33 +1332,18 @@ Stmt Parser::parse_run() {
     stmt->line = current().line;
     stmt->column = current().column;
 
-    // RUN has several forms:
-    // RUN                  - run current program from start
-    // RUN 100              - run current program from line 100
-    // RUN "filename"       - load and run program
-    // RUN "filename",R     - load and run, keep variables
-    // RUN "filename",100   - load and run from line 100 (not standard but supported)
-
-    // Check if we have a filename (string expression) or line number
-    if (check(TokenType::STRING)) {
+    stmt->load_only = tokens_[pos_-1].type == TokenType::LOAD;
+    if (check(TokenType::NUMBER) && !stmt->load_only) {
+        stmt->start_line = line_number(advance().value);
+    } else if (stmt->load_only || is_expression_start()) {
         stmt->filename = parse_expression();
-
-        // Check for ,R (keep variables) or ,line_number
         if (match(TokenType::COMMA)) {
-            if (check(TokenType::IDENTIFIER) && current().value == "r") {
-                advance();
-                stmt->keep_variables = true;
-            } else if (check(TokenType::NUMBER)) {
-                stmt->start_line = static_cast<int>(std::stod(current().value));
-                advance();
-            }
+            if (match_word("r")) stmt->load_only = false;
+            else if (!stmt->load_only && check(TokenType::NUMBER))
+                stmt->start_line = line_number(advance().value);
+            else fail(ErrorCode::SYNTAX_ERROR);
         }
-    } else if (check(TokenType::NUMBER)) {
-        // RUN line_number
-        stmt->start_line = static_cast<int>(std::stod(current().value));
-        advance();
     }
-    // Otherwise, RUN with no arguments - run from start
 
     return Stmt{std::move(stmt)};
 }
@@ -1548,7 +1353,7 @@ Stmt Parser::parse_run() {
 // ============================================================================
 
 // Precedence (lowest to highest):
-// IMP < EQV < XOR < OR < AND < NOT < comparison < + - < MOD < \ < * / < ^ < unary
+// IMP < EQV < XOR < OR < AND < NOT < comparison < + - < MOD < \ < * / < unary < ^
 
 Expr Parser::parse_expression() {
     return parse_imp_expr();
@@ -1636,6 +1441,17 @@ Expr Parser::parse_comparison() {
     while (check_any({TokenType::EQUAL, TokenType::NOT_EQUAL, TokenType::LESS_THAN,
                       TokenType::GREATER_THAN, TokenType::LESS_EQUAL, TokenType::GREATER_EQUAL})) {
         Token op = advance();
+        while (check_any({TokenType::EQUAL, TokenType::NOT_EQUAL, TokenType::LESS_THAN,
+                          TokenType::GREATER_THAN, TokenType::LESS_EQUAL, TokenType::GREATER_EQUAL}))
+            op.value += advance().value;
+        if (op.value.size() > 1) {
+            std::sort(op.value.begin(), op.value.end());
+            if (op.value == "<=") op.type = TokenType::LESS_EQUAL;
+            else if (op.value == "=>") op.type = TokenType::GREATER_EQUAL;
+            else if (op.value == "<>") op.type = TokenType::NOT_EQUAL;
+            else if (op.value == "<=>") op.type = TokenType::REL_ANY;
+            else fail(ErrorCode::SYNTAX_ERROR);
+        }
         Expr right = parse_additive();
         left = make_expr<BinaryExpr>(op.type, std::move(left), std::move(right), op.line, op.column);
     }
@@ -1697,27 +1513,26 @@ Expr Parser::parse_power() {
     // Power base is a primary (number, variable, parenthesized expr)
     Expr left = parse_primary();
 
-    // Power is right-associative and has highest precedence (before unary minus)
-    if (match(TokenType::POWER)) {
-        int line = tokens_[pos_ - 1].line;
-        int col = tokens_[pos_ - 1].column;
-        Expr right = parse_power();  // Right-associative
-        return make_expr<BinaryExpr>(TokenType::POWER, std::move(left), std::move(right), line, col);
+    while (match(TokenType::POWER)) {
+        auto op = tokens_[pos_-1];
+        while (match(TokenType::PLUS)) {}
+        Expr right = check_any({TokenType::MINUS, TokenType::NOT})
+            ? parse_unary() : parse_primary();
+        left = make_expr<BinaryExpr>(op.type, std::move(left), std::move(right), op.line, op.column);
     }
 
     return left;
 }
 
 Expr Parser::parse_unary() {
+    if (check(TokenType::NOT)) return parse_not_expr();
     // Unary minus/plus has lower precedence than exponentiation
     // So -2^2 = -(2^2) = -4, not (-2)^2 = 4
     if (check_any({TokenType::MINUS, TokenType::PLUS})) {
         Token op = advance();
         Expr operand = parse_unary();  // Allow chained unary operators like --x
-        if (op.type == TokenType::MINUS) {
-            return make_expr<UnaryExpr>(TokenType::MINUS, std::move(operand), op.line, op.column);
-        }
-        return operand;  // Unary + is a no-op
+        if (op.type == TokenType::PLUS) return operand;
+        return make_expr<UnaryExpr>(op.type, std::move(operand), op.line, op.column);
     }
 
     return parse_power();  // Try power expression (which handles primary)
@@ -1729,7 +1544,7 @@ Expr Parser::parse_primary() {
 
     // Number literal
     if (check(TokenType::NUMBER)) {
-        double value = std::stod(current().value);
+        Value value = current().number;
         advance();
         return make_expr<NumberExpr>(value, line, col);
     }
@@ -1790,25 +1605,23 @@ Expr Parser::parse_primary() {
         TokenType::INKEY, TokenType::INPUT_FUNC,
         TokenType::EOF_FUNC, TokenType::LOC, TokenType::LOF,
         TokenType::PEEK, TokenType::POS, TokenType::FRE,
-        TokenType::TAB, TokenType::SPC, TokenType::USR, TokenType::VARPTR,
+        TokenType::USR, TokenType::VARPTR,
         TokenType::INP, TokenType::LPOS,
         TokenType::TIMER, TokenType::DATE_FUNC, TokenType::TIME_FUNC,
         TokenType::ENVIRON_FUNC, TokenType::ERROR_FUNC
     };
 
     if (functions.count(current().type)) {
-        std::string name = current().value;
-        advance();
-
+        auto token = advance();
         std::vector<Expr> args;
         if (match(TokenType::LPAREN)) {
-            if (!check(TokenType::RPAREN)) {
-                args = parse_expression_list();
-            }
+            do {
+                if (token.type == TokenType::INPUT_FUNC && args.size() == 1) match(TokenType::HASH);
+                args.push_back(parse_expression());
+            } while (match(TokenType::COMMA));
             expect(TokenType::RPAREN, "Expected ')' after function arguments");
         }
-
-        return make_expr<FunctionCallExpr>(std::move(name), std::move(args), line, col);
+        return make_expr<FunctionCallExpr>(token.value, std::move(args), line, col);
     }
 
     // Variable or array access
@@ -1820,8 +1633,9 @@ Expr Parser::parse_primary() {
 
         // Check for user-defined function call (FNA, FNB, etc.)
         // These are identifiers that start with "fn" and have at least one more character
-        if (name.length() > 2 && name.substr(0, 2) == "fn" && check(TokenType::LPAREN)) {
-            advance();  // consume (
+        if (name.length() > 2 && name.substr(0, 2) == "fn") {
+            if (!match(TokenType::LPAREN))
+                return make_expr<FunctionCallExpr>(std::move(name), std::vector<Expr>{}, line, col);
             std::vector<Expr> args;
             if (!check(TokenType::RPAREN)) {
                 args = parse_expression_list();

@@ -9,6 +9,7 @@
 #include <set>
 #include <functional>
 #include "value.hpp"
+#include "math_521.hpp"
 #include "ast.hpp"
 #include "error.hpp"
 
@@ -59,6 +60,7 @@ struct PC {
 // ============================================================================
 
 struct ForLoopState {
+    std::string variable;
     PC resume_pc;       // PC to return to after NEXT
     double end_value;   // Loop termination value
     double step_value;  // Step value
@@ -82,6 +84,7 @@ struct StackEntry {
 class StatementTable {
 public:
     void build(Program& program);
+    void set_direct(Line& line);
 
     // Merge lines from another program (MERGE command)
     void merge(Program& program);
@@ -94,6 +97,7 @@ public:
 
     // Get next PC (sequential)
     PC next(const PC& current) const;
+    PC retry(PC failed) const;
 
     // Find PC for line number
     PC find_line(int line_num) const;
@@ -108,6 +112,10 @@ public:
     std::vector<std::unique_ptr<Line>> merged_lines_;
 
 private:
+    void index_line(Line& line);
+    std::map<std::pair<int,int>, int> branch_end_;
+    std::map<std::pair<int,int>, int> branch_start_;
+
     // Map of (line, stmt) -> statement pointer
     std::map<std::pair<int, int>, Stmt*> table_;
 
@@ -136,10 +144,17 @@ public:
     void load(Program& program);
 
     // Reset state (but keep program)
-    void reset();
+    void reset(bool keep_files = false);
 
     // Clear everything
     void clear();
+
+    std::string key(const std::string& name) const;
+    void retain_common(Program& source, bool all, bool merge);
+    void close_files();
+    bool system_exit = false;
+    bool base_declared = false;
+    bool cleared = false;
 
     // ========== Variable Access ==========
     Value get_variable(const std::string& name);
@@ -151,6 +166,7 @@ public:
     void set_array(const std::string& name, const std::vector<int>& indices, const Value& value);
     void dim_array(const std::string& name, const std::vector<int>& dimensions, VarType type);
     void erase_array(const std::string& name);
+    bool has_arrays() const { return !arrays_.empty(); }
     bool has_array(const std::string& name) const;
 
     // ========== Execution State ==========
@@ -160,12 +176,13 @@ public:
 
     // ========== Control Flow ==========
     std::vector<StackEntry> exec_stack; // GOSUB/WHILE stack
-    std::unordered_map<std::string, ForLoopState> for_states;  // FOR loop states
+    std::vector<ForLoopState> for_states;
 
     // ========== DATA/READ ==========
     std::vector<Value> data_values;     // All DATA values
     size_t data_ptr = 0;                // Current READ position
-    std::unordered_map<int, size_t> data_line_map;  // Line -> first data index
+    std::vector<int> data_lines;
+    std::map<int, size_t> data_line_map;  // Line -> first data index
 
     // Collect DATA from program
     void collect_data(Program& program);
@@ -181,14 +198,20 @@ public:
 
     // ========== File I/O ==========
     std::unordered_map<int, std::fstream> files;
+    std::unordered_map<int, FileMode> modes;
+    std::unordered_map<int, size_t> columns;
 
     // Field buffer for random access files
     struct FieldBuffer {
         std::vector<char> buffer;                                    // The actual data buffer
         std::unordered_map<std::string, std::pair<int, int>> fields; // var_name -> (offset, width)
         int current_record = 0;
+        size_t cursor = 0;
+        bool eof = false;
     };
     std::unordered_map<int, FieldBuffer> field_buffers;
+    void set_field(const std::string& name, const std::string& text);
+    void refresh_fields(int number);
 
     // ========== Error Handling ==========
     std::optional<int> error_handler_line;
@@ -200,7 +223,7 @@ public:
     // ========== State ==========
     int array_base = 0;         // OPTION BASE (0 or 1)
     bool trace_on = false;      // TRON/TROFF
-    double rnd_last = 0.5;      // Last RND value (for seeding)
+    RandomSequence random;
     std::set<PC> breakpoints;   // Breakpoints
     bool break_requested = false;  // Ctrl+C
     bool direct_mode = false;   // True when executing in immediate/direct mode
@@ -209,7 +232,7 @@ public:
     std::unordered_map<char, VarType> def_type_map;
 
     // ========== COMMON Variables ==========
-    std::vector<std::string> common_vars;  // Variable names declared in COMMON (order matters)
+    std::unordered_map<std::string, Value> locals;
 
     // ========== Helpers ==========
     VarType resolve_type(const std::string& name) const;

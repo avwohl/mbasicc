@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include "value.hpp"
 #include <unordered_map>
 
 namespace mbasic {
@@ -108,6 +109,7 @@ enum class TokenType {
     TROFF,
     WAIT,
     WIDTH,
+    NULL_STMT,
 
     // Operators - Arithmetic
     PLUS,
@@ -121,6 +123,7 @@ enum class TokenType {
     // Operators - Relational
     EQUAL,
     NOT_EQUAL,
+    REL_ANY,
     LESS_THAN,
     GREATER_THAN,
     LESS_EQUAL,
@@ -215,6 +218,9 @@ struct Token {
     int line;
     int column;
     std::string original_case;  // Original case for identifiers
+
+    Value number{};
+    bool invalid_name = false;
 
     Token() : type(TokenType::END_OF_FILE), line(0), column(0) {}
 

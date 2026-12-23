@@ -12,7 +12,7 @@ namespace mbasic {
 
 class Parser {
 public:
-    explicit Parser(std::vector<Token> tokens);
+    explicit Parser(std::vector<Token> tokens, bool defer_errors = false);
 
     // Parse entire program
     Program parse();
@@ -23,9 +23,7 @@ public:
 private:
     std::vector<Token> tokens_;
     size_t pos_ = 0;
-
-    // DEF type map (populated in first pass)
-    std::unordered_map<char, VarType> def_type_map_;
+    bool defer_errors_;
 
     // Token access
     const Token& current() const;
@@ -38,16 +36,16 @@ private:
     bool match_any(std::initializer_list<TokenType> types);
     Token expect(TokenType type, const std::string& msg);
 
-    // Two-pass parsing
-    void collect_def_types();
+    bool match_word(const std::string& word);
 
     // Program structure
     Line parse_line();
     Stmt parse_statement();
+    Stmt parse_statement_body();
+    Range parse_deletion();
 
     // Statement parsers
     Stmt parse_print();
-    Stmt parse_lprint();
     Stmt parse_input();
     Stmt parse_line_input();
     Stmt parse_let();
