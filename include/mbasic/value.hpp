@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 #include <cstdint>
-#include <cmath>
+#include <math.h>
 #include <limits>
 
 namespace mbasic {
@@ -56,7 +56,7 @@ inline const std::string& string_value(const Value& v) {
 }
 
 inline int checked_number(const Value& v, int low, int high, int error = ErrorCode::ILLEGAL_FUNCTION_CALL) {
-    double n = std::round(to_number(v));
+    double n = ::round(to_number(v));
     if (!(n >= low && n <= high)) fail(error);
     return static_cast<int>(n);
 }

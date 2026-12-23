@@ -1,7 +1,7 @@
 #include "mbasic/interpreter.hpp"
 #include "mbasic/program_io.hpp"
 #include <cstdio>
-#include <cmath>
+#include <math.h>
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
@@ -708,7 +708,7 @@ Value Interpreter::eval_binary(const BinaryExpr& e) {
             if ((e.op == T::DIVIDE && b == 0) || (e.op == T::POWER && a == 0 && b < 0)) {
                 if (runtime_.error_handler_line) fail(ErrorCode::DIVISION_BY_ZERO);
                 io_->print("Division by zero\n");
-                result = std::copysign(std::numeric_limits<float>::max()/2, a);
+                result = ::copysign(std::numeric_limits<float>::max()/2, a);
             } else {
                 result = e.op == T::DIVIDE ? a/b : std::pow(a,b);
                 if (std::isnan(result)) fail(ErrorCode::ILLEGAL_FUNCTION_CALL);
@@ -866,7 +866,7 @@ Value Interpreter::builtin_exp(const std::vector<Value>& args) {
 }
 
 Value Interpreter::builtin_fix(const std::vector<Value>& args) {
-    return coerce_to(std::trunc(to_number(args[0])), get_type(args[0]));
+    return coerce_to(::trunc(to_number(args[0])), get_type(args[0]));
 }
 
 Value Interpreter::builtin_int(const std::vector<Value>& args) {

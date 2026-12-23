@@ -1,6 +1,6 @@
 #include "mbasic/math_521.hpp"
 #include "mbasic/error.hpp"
-#include <cmath>
+#include <math.h>
 
 namespace mbasic {
 namespace {
@@ -18,7 +18,7 @@ double unpack(uint32_t word) {
 double round_significand(double value) {
     int exponent;
     double fraction = std::frexp(value, &exponent);
-    return std::ldexp(std::round(std::ldexp(fraction, 24)), exponent - 24);
+    return std::ldexp(::round(std::ldexp(fraction, 24)), exponent - 24);
 }
 
 double single(double value) {
@@ -67,7 +67,7 @@ double round_single_for_print(double magnitude) {
         magnitude = round_significand(magnitude * 10);
         --power;
     }
-    return std::round(magnitude) * std::pow(10.0, power);
+    return ::round(magnitude) * std::pow(10.0, power);
 }
 
 float RandomSequence::next(double argument) {

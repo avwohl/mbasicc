@@ -1,6 +1,7 @@
 #include "mbasic/interpreter.hpp"
 #include <algorithm>
 #include <iomanip>
+#include <math.h>
 #include <sstream>
 
 namespace mbasic {
@@ -145,7 +146,7 @@ struct NumericField {
         long double scaled = magnitude*scale;
         if (get_type(value) == VarType::SINGLE && places < precision-1)
             scaled = static_cast<float>(scaled);
-        if (std::isfinite(scaled) && scale != 0) magnitude = std::round(scaled)/scale;
+        if (std::isfinite(scaled) && scale != 0) magnitude = ::round(scaled)/scale;
         std::ostringstream out;
         out << std::fixed << std::setprecision(decimals) << magnitude;
         auto text = out.str();
